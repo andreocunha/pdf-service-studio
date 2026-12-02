@@ -1184,7 +1184,11 @@ const textToParagraphs = (node: Extract<LayoutNode, { k: 'text' }>, region: Box,
   // Uma linha que no Studio passa da área (título da capa até 60px da borda,
   // margem de 67px): avança um pouco na margem em vez de quebrar.
   const over = (node.inkRight ?? right(node.box)) + 8 - right(region);
-  const indentRight = wrapped ? Math.max(0, right(region) - right(node.box) - 2) : over > 0 ? -Math.min(over, 24) : 0;
+  // Texto que quebra linha e passa da área (data da capa num ladrilho que vai
+  // até 34px da borda): a largura do Studio vale, avançando na margem — presa
+  // na margem, "Campinas," quebrava no meio e a capa crescia uma linha.
+  const room = right(region) - right(node.box);
+  const indentRight = wrapped ? (room < 0 ? Math.max(-48, room) : Math.max(0, room - 2)) : over > 0 ? -Math.min(over, 24) : 0;
   // Uma linha centralizada/à direita: o centro (ou a borda direita) fica onde
   // estava, com folga dos dois lados pra não quebrar se o Word desenhar maior.
   const slack = node.box.w * 0.15 + 4;
@@ -2389,9 +2393,33 @@ const frozenTable = (t: TIR): boolean => t.rows.some((r) => r.cells.some((c) => 
 /** Marca os parágrafos (também os de dentro das tabelas) com entrelinha fixa. */
 const freezeLines = (items: OutIR[]): void => {
   for (const item of items) {
-    if (item.kind === 'p') item.frozen = true;
-    else for (const row of item.rows) for (const cell of row.cells) freezeLines(cell.children);
+    if (item.kind === 'p') {
+      item.frozen = true;
+      keepStudioLines(item);
+    } else for (const row of item.rows) for (const cell of row.cells) freezeLines(cell.children);
   }
+};
+
+/**
+ * Texto de várias linhas na capa (ou sobre arte): as linhas do Studio, com
+ * quebra manual, e uma folga de largura. Com a entrelinha fixa, uma linha a
+ * mais no Word empurra tudo que vem depois — "Campinas, 28 de julho" quebrou
+ * no meio da palavra e o pé da capa foi para outra página (doc f55ee9fa).
+ */
+const keepStudioLines = (p: PIR): void => {
+  if (!p.runs.some((r) => r.kind === 'text' && r.run.breaks?.some((i) => i > 0))) return;
+  p.runs = p.runs.flatMap((r): RunIR[] => {
+    if (r.kind !== 'text' || !r.run.breaks?.length) return [r];
+    const cuts = [...new Set([0, ...r.run.breaks.filter((i) => i > 0 && i < r.text.length), r.text.length])].sort((a, b) => a - b);
+    return cuts.slice(0, -1).flatMap((at, k): RunIR[] => {
+      const text = r.text.slice(at, cuts[k + 1]);
+      const piece: RunIR = { ...r, text: k < cuts.length - 2 ? text.replace(/ +$/, '') : text };
+      return k ? [{ kind: 'br' }, piece] : [piece];
+    });
+  });
+  // Cada linha já é a do Studio: a folga só evita que o Word, com a letra um
+  // pouco mais larga, quebre a linha de novo.
+  p.indentRight = (p.indentRight ?? 0) - 16;
 };
 
 const toParagraph = (p: PIR): Paragraph => {

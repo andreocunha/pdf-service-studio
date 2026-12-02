@@ -35,6 +35,21 @@ export const coverPagesOf = (layout: DocumentLayout): Set<number> => {
   // por cima do fundo, acompanhando o texto.
   const hasArt = (i: number) => layout.blocks.filter((b) => b.page === i).some((b) => art(b.tree) >= 0.15 * pageArea);
   if (pages.length > 1 && ownBackground(0, 1) && hasArt(0)) covers.add(0);
+  // Capa dos modelos do Studio e da IA: a arte (ladrilhos, formas) é o fundo
+  // próprio da página e o bloco da página inteira só tem TEXTO por cima. Como
+  // tabela, o texto andava no Word do Mac e o pé da capa caía numa página
+  // nova (doc f55ee9fa, 02/12/2026). Com caixas, campos ou imagens no bloco
+  // (capa da Caixa, 818a784f) fica tabela: o texto acompanha a caixa. Só a
+  // primeira página: o sumário de página inteira continua tabela (linha 27).
+  const onlyText = (t: LayoutNode | null): boolean =>
+    !t || t.k === 'text'
+      ? !t || !((t as { fill?: string }).fill || (t as { border?: object }).border || (t as { paint?: boolean }).paint)
+      : t.k === 'box' && !(t.fill || t.border || t.paint || t.bgImage) && t.kids.every(onlyText);
+  const textCover = (i: number) => {
+    const blocks = layout.blocks.filter((b) => b.page === i && b.tree);
+    return blocks.length === 1 && blocks[0].box.h >= layout.meta.pageHeightPx * 0.9 && onlyText(blocks[0].tree);
+  };
+  if (pages.length > 1 && ownBackground(0, 1) && textCover(0)) covers.add(0);
   // Contracapa só com pouco texto: a última página do anexo, com fundo
   // próprio mas conteúdo corrido, não é capa (ia inteira pro cabeçalho).
   const chars = (i: number) => {
