@@ -49,7 +49,6 @@ export const coverPagesOf = (layout: DocumentLayout): Set<number> => {
     const blocks = layout.blocks.filter((b) => b.page === i && b.tree);
     return blocks.length === 1 && blocks[0].box.h >= layout.meta.pageHeightPx * 0.9 && onlyText(blocks[0].tree);
   };
-  if (pages.length > 1 && ownBackground(0, 1) && textCover(0)) covers.add(0);
   // Contracapa só com pouco texto: a última página do anexo, com fundo
   // próprio mas conteúdo corrido, não é capa (ia inteira pro cabeçalho).
   const chars = (i: number) => {
@@ -62,6 +61,9 @@ export const coverPagesOf = (layout: DocumentLayout): Set<number> => {
     layout.blocks.filter((b) => b.page === i).forEach((b) => walk(b.tree));
     return n;
   };
+  // Capa = sem o menu, sem número de página e com pouco texto; uma página de conteúdo de fundo
+  // próprio (com menu, ou texto corrido) segue tabela, com links e marcadores.
+  if (pages.length > 1 && ownBackground(0, 1) && !pages[0].nav && !pages[0].footer?.number && chars(0) <= 400 && textCover(0)) covers.add(0);
   const last = pages.length - 1;
   if (pages.length > 2 && ownBackground(last, last - 1) && chars(last) <= 150 && hasArt(last)) covers.add(last);
   return covers;

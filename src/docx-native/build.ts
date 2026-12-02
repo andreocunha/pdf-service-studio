@@ -1184,11 +1184,7 @@ const textToParagraphs = (node: Extract<LayoutNode, { k: 'text' }>, region: Box,
   // Uma linha que no Studio passa da área (título da capa até 60px da borda,
   // margem de 67px): avança um pouco na margem em vez de quebrar.
   const over = (node.inkRight ?? right(node.box)) + 8 - right(region);
-  // Texto que quebra linha e passa da área (data da capa num ladrilho que vai
-  // até 34px da borda): a largura do Studio vale, avançando na margem — presa
-  // na margem, "Campinas," quebrava no meio e a capa crescia uma linha.
-  const room = right(region) - right(node.box);
-  const indentRight = wrapped ? (room < 0 ? Math.max(-48, room) : Math.max(0, room - 2)) : over > 0 ? -Math.min(over, 24) : 0;
+  const indentRight = wrapped ? Math.max(0, right(region) - right(node.box) - 2) : over > 0 ? -Math.min(over, 24) : 0;
   // Uma linha centralizada/à direita: o centro (ou a borda direita) fica onde
   // estava, com folga dos dois lados pra não quebrar se o Word desenhar maior.
   const slack = node.box.w * 0.15 + 4;
@@ -1476,7 +1472,7 @@ const renderBand = async (band: LayoutNode[], region: Box, ctx: Ctx): Promise<Ou
     const outside = band.filter((o) => o !== backdrop && !inside.includes(o));
     const children = await renderRegion(inside, backdrop.box, ctx);
     // Texto em cima da imagem: linha fixa, senão ele anda no Word do Mac (frozenLine).
-    freezeLines(children);
+    freezeLines(children, true);
     const table: TIR = {
       kind: 't',
       width: backdrop.box.w,
@@ -2271,7 +2267,7 @@ const renderComplex = async (tree: LayoutNode, region: Box, ctx: Ctx): Promise<O
   const cols = bands(texts, 'x');
   const children = !texts.length ? [] : cols.length > 1 ? withGap([await renderColumns(cols, box, ctx, [])], union(texts).y - box.y) : await renderRegion(texts, box, ctx);
   // Texto em cima da captura: linha fixa, senão ele anda no Word do Mac (frozenLine).
-  if (textOverArt) freezeLines(children);
+  if (textOverArt) freezeLines(children, true);
   return [
     {
       kind: 't',
@@ -2391,12 +2387,12 @@ const frozenLine = (p: PIR): number | null => {
 const frozenTable = (t: TIR): boolean => t.rows.some((r) => r.cells.some((c) => c.children.some((k) => k.kind === 'p' ? k.frozen : frozenTable(k))));
 
 /** Marca os parágrafos (também os de dentro das tabelas) com entrelinha fixa. */
-const freezeLines = (items: OutIR[]): void => {
+const freezeLines = (items: OutIR[], inCell: boolean): void => {
   for (const item of items) {
     if (item.kind === 'p') {
       item.frozen = true;
-      keepStudioLines(item);
-    } else for (const row of item.rows) for (const cell of row.cells) freezeLines(cell.children);
+      keepStudioLines(item, inCell);
+    } else for (const row of item.rows) for (const cell of row.cells) freezeLines(cell.children, true);
   }
 };
 
@@ -2406,20 +2402,52 @@ const freezeLines = (items: OutIR[]): void => {
  * mais no Word empurra tudo que vem depois — "Campinas, 28 de julho" quebrou
  * no meio da palavra e o pé da capa foi para outra página (doc f55ee9fa).
  */
-const keepStudioLines = (p: PIR): void => {
-  if (!p.runs.some((r) => r.kind === 'text' && r.run.breaks?.some((i) => i > 0))) return;
-  p.runs = p.runs.flatMap((r): RunIR[] => {
-    if (r.kind !== 'text' || !r.run.breaks?.length) return [r];
-    const cuts = [...new Set([0, ...r.run.breaks.filter((i) => i > 0 && i < r.text.length), r.text.length])].sort((a, b) => a - b);
-    return cuts.slice(0, -1).flatMap((at, k): RunIR[] => {
+const keepStudioLines = (p: PIR, inCell: boolean): void => {
+  // Justificado: o Word estica a linha que termina em quebra manual. Na célula
+  // (texto sobre arte) não há folga para dar — sem ela, a linha do Studio que
+  // não cabe no Word vira duas ("Checklist rápido", 2f6114e9): fica como era.
+  if (inCell || p.align === 'both' || !p.runs.some((r) => r.kind === 'text' && r.run.breaks?.length)) return;
+  const out: RunIR[] = [];
+  for (const r of p.runs) {
+    if (r.kind !== 'text' || !r.run.breaks?.length) {
+      out.push(r);
+      continue;
+    }
+    // Os índices são do texto do Studio; o daqui pode ter perdido o marcador
+    // ("1. ") ou espaços das pontas.
+    const t = r.run.t ?? '';
+    const off = t.endsWith(r.text) ? t.length - r.text.length : t.indexOf(r.text);
+    if (off < 0) {
+      out.push(r);
+      continue;
+    }
+    // Trecho que começa numa linha nova (outro estilo depois da quebra; o
+    // índice é o da primeira letra, depois dos espaços). Depois de um <br>
+    // não entra outra: seria uma linha em branco.
+    const lead = Math.max(0, r.text.search(/\S/));
+    const startsLine = r.run.breaks.some((i) => i - off <= lead);
+    if (startsLine && out.some((o) => o.kind === 'text') && out[out.length - 1].kind !== 'br') out.push({ kind: 'br' });
+    const inner = r.run.breaks.map((i) => i - off).filter((i) => i > lead && i < r.text.length);
+    const cuts = [...new Set([0, ...inner, r.text.length])].sort((a, b) => a - b);
+    cuts.slice(0, -1).forEach((at, k) => {
       const text = r.text.slice(at, cuts[k + 1]);
-      const piece: RunIR = { ...r, text: k < cuts.length - 2 ? text.replace(/ +$/, '') : text };
-      return k ? [{ kind: 'br' }, piece] : [piece];
+      if (k) out.push({ kind: 'br' });
+      out.push({ ...r, text: k < cuts.length - 2 ? text.replace(/ +$/, '') : text });
     });
+  }
+  // Linha que termina em quebra perde o espaço do fim (o trecho antes da quebra entre estilos).
+  out.forEach((r, i) => {
+    if (r.kind === 'text' && out[i + 1]?.kind === 'br') out[i] = { ...r, text: r.text.replace(/ +$/, '') };
   });
+  p.runs = out;
   // Cada linha já é a do Studio: a folga só evita que o Word, com a letra um
-  // pouco mais larga, quebre a linha de novo.
-  p.indentRight = (p.indentRight ?? 0) - 16;
+  // pouco mais larga, quebre a linha de novo. Do lado que não muda a posição
+  // (à esquerda cresce à direita; centralizado, metade de cada lado).
+  if (p.align === 'right') p.indentLeft = (p.indentLeft ?? 0) - 16;
+  else if (p.align === 'center') {
+    p.indentLeft = (p.indentLeft ?? 0) - 8;
+    p.indentRight = (p.indentRight ?? 0) - 8;
+  } else p.indentRight = (p.indentRight ?? 0) - 16;
 };
 
 const toParagraph = (p: PIR): Paragraph => {
@@ -3044,7 +3072,7 @@ export const buildDocument = async ({ layout, fonts, assets, background, coverPa
       if (texts.length) {
         const top = pageTop(group.pages[0]);
         const cover = await renderRegion(texts, { x: pad.left, y: top + marginTop, w: pageW - pad.left - pad.right, h: pageH }, ctx);
-        freezeLines(cover);
+        freezeLines(cover, false);
         body.push(...cover);
         // Folga pro parágrafo da quebra de página caber ainda na capa.
         coverBottom.set(gi, Math.max(0, top + pageH - bottom(union(texts)) - 8));
@@ -3195,7 +3223,7 @@ export const buildDocument = async ({ layout, fonts, assets, background, coverPa
       headerDistance = Math.max(0, nav.tree.box.y - pageTop(group.pages[0]));
       navIR = await renderRegion([nav.tree], { x: pad.left, y: nav.tree.box.y, w: pageW - pad.left - pad.right, h: nav.tree.box.h }, ctx);
       // Texto em cima das pílulas: linha fixa (frozenLine).
-      freezeLines(navIR);
+      freezeLines(navIR, true);
     }
 
     const withFooter = group.pages.find((i) => layout.pages[i]?.footer?.number);
