@@ -188,7 +188,9 @@ const envMs = (name: string, fallback: number): number => {
 };
 const OFFICE_NATIVE_BUDGET_MS = envMs('OFFICE_NATIVE_BUDGET_MS', envMs('DOCX_NATIVE_BUDGET_MS', 90_000));
 const OFFICE_NATIVE_MS_PER_PAGE = envMs('OFFICE_NATIVE_MS_PER_PAGE', 1_500);
-const OFFICE_NATIVE_MAX_BUDGET_MS = envMs('OFFICE_NATIVE_MAX_BUDGET_MS', 600_000);
+// Teto abaixo dos 5 min em que a borda do Railway corta a conexão (499 nos
+// logs de rede): passar disso só gasta CPU para um arquivo que ninguém recebe.
+const OFFICE_NATIVE_MAX_BUDGET_MS = envMs('OFFICE_NATIVE_MAX_BUDGET_MS', 270_000);
 
 const withRealFonts = async (docx: Buffer, pdf: Buffer, documentId: string): Promise<Buffer> => {
   const t0 = Date.now();

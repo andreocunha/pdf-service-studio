@@ -253,12 +253,16 @@ export const makeAssets = (page: Page, signal?: AbortSignal): Assets => {
     if (rect === 'hidden' || !rect.width || !rect.height) throw new Error(`Node ${id} is empty or not visible`);
     await page.evaluate(`(() => {
       const target = document.querySelector('[data-dx="${id}"]');
-      // O que já estava escondido continua escondido (texto oculto não aparece na captura).
-      const was = new Map([...target.querySelectorAll('*')].map((e) => [e, getComputedStyle(e).visibility]));
-      const set = (e, v) => { if (!e.hasAttribute('data-dx-vis')) e.setAttribute('data-dx-vis', e.style.visibility); e.style.visibility = v; };
-      for (const e of document.querySelectorAll('body *')) set(e, 'hidden');
-      set(target, 'visible');
-      for (const e of target.querySelectorAll('*')) set(e, ${alone} || was.get(e) !== 'visible' ? 'hidden' : 'visible');
+      // Uma regra de CSS esconde tudo e só o que aparece ganha marca: mexer
+      // no estilo de cada elemento do documento (100 mil+ num de 160 páginas)
+      // a cada captura estourava o prazo do Word nativo. O que já estava
+      // escondido continua escondido (texto oculto não aparece na captura).
+      target.setAttribute('data-dx-show', '');
+      if (!${alone}) for (const e of target.querySelectorAll('*')) if (getComputedStyle(e).visibility === 'visible') e.setAttribute('data-dx-show', '');
+      const hide = document.createElement('style');
+      hide.id = 'dx-hide';
+      hide.textContent = 'body *:not([data-dx-show]) { visibility: hidden !important; } [data-dx-show] { visibility: visible !important; }';
+      document.head.appendChild(hide);
       // A página do PDF força "html, body { background: white !important }": só inline !important ganha.
       for (const e of [document.documentElement, document.body]) { e.setAttribute('data-dx-bg', e.style.background); e.style.setProperty('background', 'transparent', 'important'); }
       if (${mode === 'notext'}) {
@@ -281,37 +285,72 @@ export const makeAssets = (page: Page, signal?: AbortSignal): Assets => {
       return { data, type: 'png' as const };
     } finally {
       await page.evaluate(`(() => {
-        for (const e of document.querySelectorAll('[data-dx-vis]')) { e.style.visibility = e.getAttribute('data-dx-vis'); e.removeAttribute('data-dx-vis'); }
+        for (const e of document.querySelectorAll('[data-dx-show]')) e.removeAttribute('data-dx-show');
+        document.getElementById('dx-hide')?.remove();
         for (const e of [document.documentElement, document.body]) { e.style.removeProperty('background'); e.style.background = e.getAttribute('data-dx-bg') || ''; e.removeAttribute('data-dx-bg'); }
         document.getElementById('dx-notext')?.remove();
         document.getElementById('dx-alone')?.remove();
       })()`);
     }
   };
+  // Peça repetida em toda página (a casinha do "Voltar ao menu" em cada
+  // seção da AKAD): mesma marcação, mesmo tamanho e mesma herança = mesma
+  // imagem. Uma captura só — 90 capturas repetidas custavam ~25s num
+  // documento de 130 páginas e estouravam o prazo do Word nativo.
+  const rasters = new Map<string, Promise<ImageData | null>>();
   /** Captura do elemento; recortada quando a caixa é só o pedaço visível (enfeite que passa da borda do card). */
   const raster = async (id: number, box: Box) => {
-    const full = (await page.evaluate(
-      `(() => { const r = document.querySelector('[data-dx="${id}"]')?.getBoundingClientRect(); return r && { x: r.left + scrollX, y: r.top + scrollY, w: r.width, h: r.height }; })()`,
-    )) as Box | null;
+    const seen = (await page.evaluate(
+      `(() => {
+        const e = document.querySelector('[data-dx="${id}"]');
+        if (!e) return null;
+        const r = e.getBoundingClientRect();
+        let op = 1;
+        for (let a = e; a && a !== document.body; a = a.parentElement) op *= Number(getComputedStyle(a).opacity);
+        // Estilo herdado (cor de tema por variável, fonte) entra na chave: mesma
+        // marcação em seções de cores diferentes não pode virar a mesma imagem.
+        const look = [e, ...e.querySelectorAll('*')].map((k) => {
+          const cs = getComputedStyle(k);
+          return [cs.color, cs.backgroundColor, cs.backgroundImage, cs.borderColor, cs.fill, cs.stroke, cs.fontFamily, cs.fontSize, cs.fontWeight, cs.lineHeight, cs.letterSpacing].join(',');
+        }).join(';');
+        const html = e.outerHTML.replace(/ data-dx(-[a-z]+)?="[^"]*"/g, '');
+        return { full: { x: r.left + scrollX, y: r.top + scrollY, w: r.width, h: r.height }, sig: [html, look, op].join('|') };
+      })()`,
+    )) as { full: Box; sig: string } | null;
+    const full = seen?.full;
     const cut = full && (['x', 'y', 'w', 'h'] as const).some((k) => Math.abs(full[k] - box[k]) > 0.5);
-    return capture(id, 'all', cut ? box : undefined);
+    if (!seen) return capture(id, 'all', cut ? box : undefined);
+    // A fração de pixel da posição muda o serrilhado e o arredondamento do
+    // recorte (54 × 52 em vez de 54 × 54): só reaproveita a foto idêntica.
+    const frac = (v: number) => (v - Math.floor(v)).toFixed(1);
+    const key = [seen.sig, full!.w.toFixed(1), full!.h.toFixed(1), frac(box.x), frac(box.y), frac(box.x + box.w), frac(box.y + box.h), cut ? [box.x - full!.x, box.y - full!.y, box.w, box.h].map((v) => v.toFixed(1)).join(',') : ''].join('|');
+    let shot = rasters.get(key);
+    if (!shot) {
+      shot = capture(id, 'all', cut ? box : undefined);
+      rasters.set(key, shot);
+      shot.catch(() => rasters.delete(key));
+    }
+    return shot;
   };
   const paint = (id: number) => capture(id, 'alone');
   const backdrop = (id: number, clip: Box) => capture(id, 'notext', clip);
   const layers = async (pageIndex: number, alone: number[], whole: number[], clip: Box): Promise<ImageData | null> => {
     signal?.throwIfAborted();
     await page.evaluate(`(() => {
-      const set = (e, v) => { if (!e.hasAttribute('data-dx-vis')) e.setAttribute('data-dx-vis', e.style.visibility); e.style.visibility = v; };
-      for (const e of document.querySelectorAll('body *')) set(e, 'hidden');
-      const pageEl = document.querySelector('[data-page-index="${pageIndex}"]');
-      if (pageEl) set(pageEl, 'visible');
-      for (const id of ${JSON.stringify(alone)}) { const e = document.querySelector('[data-dx="' + id + '"]'); if (e) set(e, 'visible'); }
+      // Mesma técnica da captura: uma regra esconde tudo, só o que aparece ganha marca.
+      const show = (e) => e && e.setAttribute('data-dx-show', '');
+      show(document.querySelector('[data-page-index="${pageIndex}"]'));
+      for (const id of ${JSON.stringify(alone)}) show(document.querySelector('[data-dx="' + id + '"]'));
       for (const id of ${JSON.stringify(whole)}) {
         const e = document.querySelector('[data-dx="' + id + '"]');
         if (!e) continue;
-        set(e, 'visible');
-        for (const k of e.querySelectorAll('*')) set(k, 'visible');
+        show(e);
+        for (const k of e.querySelectorAll('*')) show(k);
       }
+      const hide = document.createElement('style');
+      hide.id = 'dx-hide';
+      hide.textContent = 'body *:not([data-dx-show]) { visibility: hidden !important; } [data-dx-show] { visibility: visible !important; }';
+      document.head.appendChild(hide);
       for (const e of [document.documentElement, document.body]) { e.setAttribute('data-dx-bg', e.style.background); e.style.setProperty('background', 'transparent', 'important'); }
       // Texto solto direto na moldura vai editável por cima: fora da imagem.
       const style = document.createElement('style');
@@ -324,7 +363,8 @@ export const makeAssets = (page: Page, signal?: AbortSignal): Assets => {
       return { data: Buffer.from(shot), type: 'png' };
     } finally {
       await page.evaluate(`(() => {
-        for (const e of document.querySelectorAll('[data-dx-vis]')) { e.style.visibility = e.getAttribute('data-dx-vis'); e.removeAttribute('data-dx-vis'); }
+        for (const e of document.querySelectorAll('[data-dx-show]')) e.removeAttribute('data-dx-show');
+        document.getElementById('dx-hide')?.remove();
         for (const e of [document.documentElement, document.body]) { e.style.removeProperty('background'); e.style.background = e.getAttribute('data-dx-bg') || ''; e.removeAttribute('data-dx-bg'); }
         document.getElementById('dx-alone')?.remove();
       })()`);
