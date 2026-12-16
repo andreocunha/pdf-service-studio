@@ -18,7 +18,8 @@ import { buildDocument, PAGE_FIELD } from './build.js';
 
 /**
  * Troca o marcador do rodapé pelos campos do Word: página atual e total, com
- * a mesma defasagem do Studio ("02/28" na terceira página) e dois dígitos.
+ * a mesma defasagem do Studio ("02/28" na terceira página) e os dígitos do
+ * total ("036/128").
  */
 const pageFields = (xml: string, offsets: PageOffsets | null): string =>
   xml.replace(
@@ -27,7 +28,8 @@ const pageFields = (xml: string, offsets: PageOffsets | null): string =>
       const run = (inner: string) => `<w:r>${rPr}${inner}</w:r>`;
       // "01/12" leva zero à esquerda (como no Studio); "1" e "Página 1 de 12", não.
       const padded = (offsets?.format ?? 'page-total') === 'page-total';
-      const pic = padded ? ' \\# "00"' : '';
+      const zeros = '0'.repeat(offsets?.digits ?? 2);
+      const pic = padded ? ` \\# "${zeros}"` : '';
       const field = (name: string, offset: number) => {
         const inner = offset
           ? [
@@ -41,7 +43,7 @@ const pageFields = (xml: string, offsets: PageOffsets | null): string =>
               run(`<w:instrText xml:space="preserve"> ${offset > 0 ? '+' : '-'} ${Math.abs(offset)}${pic} </w:instrText>`),
             ]
           : [run('<w:fldChar w:fldCharType="begin"/>'), run(`<w:instrText xml:space="preserve"> ${name}${pic} </w:instrText>`)];
-        return [...inner, run('<w:fldChar w:fldCharType="separate"/>'), run(`<w:t>${padded ? '01' : '1'}</w:t>`), run('<w:fldChar w:fldCharType="end"/>')].join('');
+        return [...inner, run('<w:fldChar w:fldCharType="separate"/>'), run(`<w:t>${padded ? '1'.padStart(zeros.length, '0') : '1'}</w:t>`), run('<w:fldChar w:fldCharType="end"/>')].join('');
       };
       const page = field('PAGE', offsets?.current ?? 0);
       const total = () => field('NUMPAGES', offsets?.total ?? 0);
@@ -125,8 +127,10 @@ export const renderNativeDocx = async (args: {
     args.signal?.throwIfAborted();
     const packed = await Packer.toBuffer(doc);
     const files = unzipSync(new Uint8Array(packed)) as Zippable;
-    for (const path of Object.keys(files).filter((p) => /^word\/(header|footer)\d+\.xml$/.test(p))) {
-      files[path] = strToU8(pageFields(strFromU8(files[path] as Uint8Array), pageOffsets));
+    for (const path of Object.keys(files).filter((p) => /^word\/(header\d+|footer\d+|document)\.xml$/.test(p))) {
+      // O corpo só tem número na capa com o rodapé dentro dela (build.ts).
+      const xml = strFromU8(files[path] as Uint8Array);
+      if (xml.includes(PAGE_FIELD)) files[path] = strToU8(pageFields(xml, pageOffsets));
     }
     // Padrão da equipe: controle de órfãs/viúvas ligado e nada de "manter
     // com o próximo" (ele jogava cards inteiros pra página seguinte quando o

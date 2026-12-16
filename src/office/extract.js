@@ -642,6 +642,10 @@
       const radius = r > 0.5 ? r : undefined;
       // Girada/espelhada: o arquivo está de outro jeito — só a captura mostra igual.
       if (turned(el)) return { k: 'raster', id: nextId++, box: b, abs };
+      // Mistura com o que está atrás (mix-blend-mode, a ilustração de fundo
+      // branco que some no degradê): o Word não mistura — quem monta decide.
+      const blendOf = (e) => e && e !== document.body && getComputedStyle(e).mixBlendMode !== 'normal';
+      const blend = blendOf(el) || blendOf(el.parentElement) ? true : undefined;
       // object-fit: a imagem desenhada não é a caixa. "contain" encolhe
       // mantendo a proporção (o Word esticaria até a caixa); "cover" recorta
       // — só a captura mostra igual.
@@ -656,10 +660,10 @@
           const w = nw * k;
           const h = nh * k;
           const drawn = { x: b.x + (b.w - w) * (px ?? 0.5), y: b.y + (b.h - h) * (py ?? 0.5), w, h };
-          return { k: 'img', id: nextId++, box: drawn, src: el.currentSrc || el.src, abs, radius };
+          return { k: 'img', id: nextId++, box: drawn, src: el.currentSrc || el.src, abs, radius, blend };
         }
       }
-      return { k: 'img', id: nextId++, box: b, src: el.currentSrc || el.src, abs, radius };
+      return { k: 'img', id: nextId++, box: b, src: el.currentSrc || el.src, abs, radius, blend };
     }
     // Ícone desenhado com máscara CSS (cor recortada no formato do ícone):
     // só a captura mostra o desenho — a caixa em si é só a cor.
@@ -817,7 +821,7 @@
         const numberEl = footerEl.querySelector('[data-document-footer-number]');
         footer = {
           text: textEl ? textLeaf(textEl, null) : null,
-          number: numberEl ? { text: numberEl.textContent.trim(), format: numberEl.getAttribute('data-document-footer-format') || 'page-total', box: box(numberEl), style: runStyle(numberEl), align: getComputedStyle(numberEl).textAlign } : null,
+          number: numberEl ? { text: numberEl.textContent.trim(), format: numberEl.getAttribute('data-document-footer-format') || 'page-total', box: box(numberEl), ink: (() => { const r = document.createRange(); r.selectNodeContents(numberEl); return box(r); })(), style: runStyle(numberEl), align: getComputedStyle(numberEl).textAlign } : null,
         };
       }
       // Menu de seções: vai pro cabeçalho do Word; a assinatura (aba ativa

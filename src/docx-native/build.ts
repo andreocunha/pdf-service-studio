@@ -58,6 +58,8 @@ import { pageNumbering, type PageOffsets } from '../office/pages.js';
 const tw = (px: number) => Math.max(0, Math.round(px * 15));
 /** Tamanho de fonte: px CSS → meio-ponto. */
 const halfPt = (px: number) => Math.max(2, Math.round(px * 1.5));
+/** Tamanho (px) com que o Word desenha a fonte de `px`: o arredondado a meio ponto. */
+const wordPx = (px: number) => halfPt(px) / 1.5;
 /** px CSS → EMU (DrawingML). */
 const emu = (px: number) => Math.round(px * 9525);
 
@@ -542,7 +544,10 @@ const inlineCells = (t: TIR): TIR => {
         const m = k.margins ?? [0, 0, 0, 0];
         k.margins = [m[0] + mt, m[1], m[2] + mb, m[3]];
         if (k.backdrop && mt) k.backdrop = { ...k.backdrop, y: (k.backdrop.y ?? 0) + mt };
-        k.vAlign = k.vAlign ?? c.vAlign;
+        // Linha de dentro centralizada na célula de fora (barra "VOCÊ ESTÁ EM |
+        // Apresentação" no meio da faixa do "Voltar ao menu"): subindo as
+        // células, o centro vale pra elas — no topo, o texto grudava em cima.
+        k.vAlign = c.vAlign === 'center' && (k.vAlign ?? 'top') === 'top' ? 'center' : k.vAlign ?? c.vAlign;
         k.borders = {
           ...k.borders,
           ...(b.top ? { top: b.top } : {}),
@@ -1003,15 +1008,67 @@ const growGap = (gap: number, from: PIR): PIR => {
 };
 
 /** Encolhe as linhas sem texto da tabela até a soma das alturas caber em `avail`. */
+const rowHasText = (r: TIR['rows'][number]) => r.cells.some((c) => allParagraphs(c.children).some((p) => p.runs.some((x) => x.kind === 'text')));
+
+/**
+ * Linhas vazias no fim são só o respiro até o pé da folha: encolhem
+ * primeiro, sem mexer no resto; a última com texto em cima perde o vazio de
+ * baixo (vira "pelo menos" menor — o Word nunca corta o texto).
+ */
+const shrinkTail = (t: TIR, spare: number, pinCentered = false) => {
+  for (let i = t.rows.length - 1; i > 0 && spare > 0; i--) {
+    const r = t.rows[i];
+    // Cor de fundo pode encolher (enfeite que desce até o pé da folha); imagem não.
+    if (r.cells.some((c) => c.backdrop)) break;
+    const cut = Math.min(spare, Math.max(0, (r.height ?? 0) - 2));
+    if (rowHasText(r)) {
+      // Texto em cima e vazio embaixo (último card do slide, 2306e183): a
+      // altura vira "pelo menos" menor — o Word nunca corta o texto, só tira
+      // o vazio. Texto centralizado/embaixo subiria: fica como está — ou,
+      // com pinCentered (o "31" centralizado ao lado do título da lista), vai
+      // pro alto com o vão de cima que tinha, e fica no mesmo lugar.
+      const moving = r.cells.filter((c) => c.vAlign && c.vAlign !== 'top');
+      if (moving.length && (!pinCentered || moving.some((c) => c.vAlign !== 'center' || !c.children.every((k) => k.kind === 'p' && frozenLine(k) !== null)))) break;
+      for (const c of moving) {
+        const ps = c.children as PIR[];
+        const h = ps.reduce((a, p) => a + frozenLine(p)! + (p.spaceBefore ?? 0) + (p.spaceAfter ?? 0), 0);
+        const [mt, , mb] = c.margins ?? [0, 0, 0, 0];
+        c.vAlign = 'top';
+        c.children = withGap(c.children, Math.max(0, ((r.height ?? 0) - mt - mb - h) / 2));
+      }
+      // O vazio de baixo da linha é o espaço interno (vira espaço depois do
+      // parágrafo): ele encolhe junto, senão a linha continuava do mesmo tamanho.
+      if (pinCentered) {
+        for (const c of r.cells) {
+          if (c.margins && c.margins[2] > 4) c.margins = [c.margins[0], c.margins[1], Math.max(4, c.margins[2] - cut), c.margins[3]];
+          const tail = c.children[c.children.length - 1];
+          if (tail?.kind === 'p' && tail.spacer !== undefined && !tail.runs.length) tail.spacer = Math.max(1, tail.spacer - cut);
+        }
+      }
+      r.height = (r.height ?? 0) - cut;
+      r.exact = false;
+      break;
+    }
+    r.height = (r.height ?? 0) - cut;
+    r.exact = true;
+    spare -= cut;
+  }
+};
+
 const fitRows = (t: TIR, avail: number) => {
   // Folga embaixo do slide: o espaço interno de baixo da última linha
   // encolhe (o texto do Word é um pouco maior e o slide transbordava).
   const last = t.rows[t.rows.length - 1];
   for (const c of last?.cells ?? []) if (c.margins && c.margins[2] > 8) c.margins = [c.margins[0], c.margins[1], Math.max(8, c.margins[2] - 24), c.margins[3]];
+  const hasText = rowHasText;
+  // Folga a mais: o Word desenha as linhas de texto alguns pontos mais altas;
+  // 16px não bastava e a última linha ia sozinha pra uma folha em branco
+  // (AKAD 2306e183).
+  shrinkTail(t, t.rows.reduce((a, r) => a + (r.height ?? 0), 0) - (avail - 32));
   const total = t.rows.reduce((a, r) => a + (r.height ?? 0), 0);
   let excess = total - avail;
   if (excess <= 0) return;
-  const textless = t.rows.filter((r) => !r.cells.some((c) => allParagraphs(c.children).some((p) => p.runs.some((x) => x.kind === 'text'))));
+  const textless = t.rows.filter((r) => !hasText(r));
   const room = textless.reduce((a, r) => a + Math.max(0, (r.height ?? 0) - 2), 0);
   const k = room ? Math.min(1, excess / room) : 0;
   for (const r of textless) {
@@ -1277,7 +1334,10 @@ const union = (items: LayoutNode[]): Box => {
  */
 const lineOf = (para: Para, face: Face | null): PIR['line'] => {
   if (!para.lineHeight) return undefined;
-  const natural = (face?.lineHeight ?? 1.2) * para.fontSize;
+  // Altura natural no tamanho que o Word usa (meio ponto: 11px = 8,25pt vira
+  // 8,5pt). Com o tamanho do CSS a linha saía 3% mais alta e, numa tabela de
+  // 40 linhas, a última ia pra folha seguinte (AKAD 2306e183).
+  const natural = (face?.lineHeight ?? 1.2) * wordPx(para.fontSize);
   const m = para.lineHeight / natural;
   // Igual à natural: Simples. Diferente: Múltiplos com o fator exato (a
   // linha de uma linha só com fator < 1 é tratada em oneLineSpacing).
@@ -1414,7 +1474,7 @@ const manualClause = (node: Extract<LayoutNode, { k: 'text' }>, p: PIR, ctx: Ctx
 const oneLineSpacing = (para: Para, face: Face | null, wrapped: boolean): Pick<PIR, 'line' | 'spaceBefore' | 'spaceAfter' | 'tight' | 'studio'> => {
   const line = lineOf(para, face);
   if (wrapped || !line || line.value === 240 || !para.lineHeight || para.runs.some((r) => r.br)) return { line, studio: para.lineHeight ?? undefined };
-  const natural = (face?.lineHeight ?? 1.2) * para.fontSize;
+  const natural = (face?.lineHeight ?? 1.2) * wordPx(para.fontSize);
   const step = stacked.get(para);
   if (line.value < 240 || step) {
     const value = Math.round((240 * (step ?? para.lineHeight)) / natural);
@@ -1796,7 +1856,9 @@ const renderColumns = async (cols: LayoutNode[][], region: Box, ctx: Ctx, overla
     // Também quando é a maior parte da altura (quadrado do ícone de 60px num
     // cabeçalho de 82px): no Word a célula pintada ocupa a linha toda e o
     // ícone fica centralizado — tabela dentro da célula desalinhava.
-    if (only && only.k === 'box' && decorated(only) && !only.abs && !complexRoot(only) && only.box.h >= Math.min(rowBottom - rowTop - 1.5, (rowBottom - rowTop) * 0.6)) {
+    // Círculo com ícone: imagem (forma arredondada com o ícone dentro saía
+    // com o ícone fora do centro).
+    if (only && only.k === 'box' && decorated(only) && !only.abs && !complexRoot(only) && !iconDisc(only) && only.box.h >= Math.min(rowBottom - rowTop - 1.5, (rowBottom - rowTop) * 0.6)) {
       const pad = cellPadding(only.box, only.pad ?? [0, 0, 0, 0], only.kids);
       const inner = { x: only.box.x + pad[3], y: only.box.y + pad[0], w: only.box.w - pad[1] - pad[3], h: only.box.h - pad[0] - pad[2] };
       const children = await renderRegion(only.kids, inner, ctx);
@@ -1965,12 +2027,16 @@ const badgeRows = (cells: CellIR[], height: number): TIR['rows'] => {
   return [{ height, cells: out }];
 };
 
+/** Círculo pequeno só com ícone (a casinha do "Voltar ao menu"): vai como uma imagem redonda. */
+const iconDisc = (n: LayoutNode): boolean =>
+  smallRoundArt(n) || ((n.k === 'box' || n.k === 'shape') && !hasText(n) && roundish(n) && n.box.w <= 64 && Math.abs(n.box.w - n.box.h) <= 0.15 * n.box.w);
+
 const renderItem = async (n: LayoutNode, region: Box, ctx: Ctx): Promise<OutIR[]> => {
   if (smallRoundArt(n)) return renderItem({ k: 'raster', id: n.id, box: n.box, abs: n.abs } as LayoutNode, region, ctx);
   if (complexRoot(n)) return renderComplex(n, region, ctx);
   // Círculo pequeno só com ícone (contorno redondo): imagem redonda — célula
   // de tabela não arredonda e saía um quadrado.
-  if (smallRoundArt(n) || ((n.k === 'box' || n.k === 'shape') && !hasText(n) && roundish(n) && n.box.w <= 64 && Math.abs(n.box.w - n.box.h) <= 0.15 * n.box.w)) {
+  if (iconDisc(n)) {
     return renderItem({ k: 'raster', id: n.id, box: n.box, abs: n.abs } as LayoutNode, region, ctx);
   }
   if (n.k === 'box' && rowFlex(n) && !decorated(n)) return [await renderColumns([...n.kids].sort((a, b) => a.box.x - b.box.x).map((k) => [k]), region, ctx, [])];
@@ -2302,7 +2368,11 @@ const gridCompose = async (tree: LayoutNode, region: Box, ctx: Ctx): Promise<Out
     for (const v of vals.filter(Number.isFinite).sort((a, b) => a - b)) if (!out.length || v - out[out.length - 1] > 1.5) out.push(v);
     return out;
   };
-  const xs = snap([L, R, ...contents.map((c) => clampX(c.span.x)), ...rects.flatMap((r) => [clampX(r.box.x), clampX(right(r.box))])]);
+  // Card pintado termina onde termina: sem a borda direita dele, a célula
+  // (e a cor) ia até a próxima coluna — a etiqueta "17 COBERTURAS" da AKAD
+  // atravessava a página até a ilustração.
+  const cardEdges = contents.filter((c) => c.card && (c.node as { fill?: string }).fill).map((c) => clampX(right(c.span)));
+  const xs = snap([L, R, ...contents.map((c) => clampX(c.span.x)), ...cardEdges, ...rects.flatMap((r) => [clampX(r.box.x), clampX(right(r.box))])]);
   const ys = snap([T, B, ...contents.map((c) => c.span.y), ...rects.flatMap((r) => [r.box.y, bottom(r.box)]), ...lines.map((l) => l.box.y)]);
   if (xs.length - 1 > 30 || ys.length - 1 > 60) return null;
   const idx = (cuts: number[], v: number) => cuts.reduce((best, c, i) => (Math.abs(c - v) < Math.abs(cuts[best] - v) ? i : best), 0);
@@ -2443,7 +2513,15 @@ const gridCompose = async (tree: LayoutNode, region: Box, ctx: Ctx): Promise<Out
     // fica "pelo menos" (cresce se alguém digitar).
     const hasRunText = cells.some((c) => allParagraphs(c.children).some((p) => p.runs.some((r) => r.kind === 'text')));
     const startsText = contents.some((cc, k) => cc.node.k === 'text' && spans[k].r0 <= r && spans[k].r1 > r);
-    rows.push({ height: y1 - y0, cells, exact: !hasRunText && !startsText });
+    // Texto que começa aqui e segue pelas linhas de baixo (o número grande
+    // "25" ao lado do título e da descrição): o Word põe a sobra da célula
+    // mesclada na primeira linha dela, não na última — cada item da lista
+    // crescia ~6pt e o último ia para a página seguinte. Linha exata quando
+    // o que termina nela cabe (com folga) no espaço do Studio; a última
+    // linha da mescla segue "pelo menos" e cresce se for preciso.
+    const live = contents.map((cc, k) => ({ cc, sp: spans[k] })).filter(({ cc, sp }) => sp.r0 <= r && sp.r1 > r && hasText(cc.node));
+    const passesOn = live.some(({ sp }) => sp.r0 === r && sp.r1 - 1 > r) && live.every(({ cc, sp }) => sp.r1 - 1 > r || y1 - bottom(cc.box) >= 1);
+    rows.push({ height: y1 - y0, cells, exact: passesOn || (!hasRunText && !startsText) });
   }
   return [{ kind: 't', width: xs[nc] - L, indent: L - region.x, rows }];
 };
@@ -2982,9 +3060,13 @@ const toTable = (t: TIR): Table => {
       const free =
         row.fit && !row.exact && !inHeader && row.cells.every((c) => !c.round && !c.backdrop && !c.vmerge && !allParagraphs(c.children).some((p) => p.frozen)) &&
         row.cells.some((c) => allParagraphs(c.children).some((p) => p.runs.some((x) => x.kind === 'text' && x.text.trim())));
+      // A altura do Studio já inclui a borda de cima/baixo (border-box); o Word
+      // soma a borda por fora — sem descontar, cada linha com fio crescia
+      // ~0,5pt e o Sumário de 40 linhas transbordava (AKAD 2306e183).
+      const edge = Math.max(0, ...row.cells.map((c) => Math.max(c.borders?.top?.w ?? 0, c.borders?.bottom?.w ?? 0)));
       return new TableRow({
           cantSplit: true,
-          height: row.height && !free ? { value: tw(Math.max(1, row.height)), rule: row.exact ? HeightRule.EXACT : HeightRule.ATLEAST } : undefined,
+          height: row.height && !free ? { value: tw(Math.max(1, row.height - edge)), rule: row.exact ? HeightRule.EXACT : HeightRule.ATLEAST } : undefined,
           children: row.cells.map((card, ci) => {
             const from = row.cells.slice(0, ci).reduce((a, c) => a + tw(c.width), 0);
             const span = spanOf(from, from + tw(card.width));
@@ -3210,17 +3292,71 @@ export const buildDocument = async ({ layout, fonts, assets, background, coverPa
   // Seção nova quando o cabeçalho muda: fundo (capa, sumário, abertura de
   // capítulo — com quebra de página) ou aba ativa do menu (guia da Lex: uma
   // seção por tópico do menu, contínua).
+  /**
+   * Abertura de capítulo (AKAD 2306e183): moldura do tamanho da folha com
+   * degradê e círculos translúcidos atrás da lista. A tabela não tem círculo
+   * nem degradê — cada círculo virava um retângulo de cor nas células, e a
+   * ilustração se perdia entre eles. Essa arte vai como imagem no cabeçalho
+   * (como a capa); textos, lista e ilustrações seguem editáveis por cima.
+   */
+  const decorOf = (i: number): { frames: LayoutNode[]; decor: LayoutNode[] } | null => {
+    if (coverPages.has(i)) return null;
+    const own = layout.blocks.filter((b) => b.page === i && b.tree);
+    if (own.length !== 1) return null;
+    const frames: LayoutNode[] = [];
+    let n = own[0].tree!;
+    while (n.k === 'box' && n.box.h >= pageH * 0.85) {
+      frames.push(n);
+      if (n.kids.length !== 1 || n.kids[0].k !== 'box') break;
+      n = n.kids[0];
+    }
+    const frame = frames[frames.length - 1];
+    if (!frame || frame.k !== 'box') return null;
+    const decor = frame.kids.filter((k) => roundish(k) && !hasText(k) && !everyNode(k).some((x) => x.k === 'img' || x.k === 'raster') && Math.min(k.box.w, k.box.h) >= 40);
+    if (decor.length < 3) return null;
+    // Ilustração misturada com o degradê (mix-blend-mode): no Word ela vinha
+    // com o fundo branco do arquivo — vai junto na arte.
+    const blended = frame.kids.filter((k) => !hasText(k) && everyNode(k).some((x) => x.k === 'img' && x.blend));
+    return { frames, decor: [...decor, ...blended] };
+  };
+  const decorPages = new Map(layout.pages.map((p) => [p.index, decorOf(p.index)] as const).filter(([, d]) => d));
   const bgKey = (i: number) => {
     const p = layout.pages[i];
     if (coverPages.has(i)) return `cover:${i}`;
+    if (decorPages.has(i)) return `decor:${i}`;
     return p?.bgImage ?? (p?.bgColor && p.bgColor !== 'ffffff' ? `color:${p.bgColor}` : 'none');
   };
-  const groups: { pages: number[]; key: string; bg: string }[] = [];
+  /** O número do rodapé como texto da página, no lugar dele (o campo PAGE entra no index.ts). */
+  // Número no corpo ocupa só onde o texto dele está (com folga pra um dígito
+  // a mais): a caixa do Studio, larga, passava por cima do "Sumário" ao lado
+  // e os dois saíam um embaixo do outro.
+  const numberNode = (num: NonNullable<NonNullable<DocumentLayout['pages'][number]['footer']>['number']>): LayoutNode => {
+    const ink = num.ink && num.ink.w > 0 ? num.ink : null;
+    const box = ink ? { x: ink.x, y: num.box.y, w: Math.min(ink.w + num.style.size * 0.7, pageW - (ink.x - layout.pages[0].box.x)), h: num.box.h } : num.box;
+    return {
+      k: 'text',
+      id: -1,
+      box,
+      paras: [{ align: ink ? 'left' : num.align, lineHeight: num.box.h, fontSize: num.style.size, runs: [{ ...num.style, t: PAGE_FIELD, link: null, width: box.w, lines: 1 }], list: null, first: num.box.y, last: num.box.y }],
+      abs: false,
+    } as unknown as LayoutNode;
+  };
+  /** Página de um bloco só, do tamanho da folha, com texto descendo até a linha do número. */
+  const textOnNumberLine = (i: number): boolean => {
+    const num = layout.pages[i]?.footer?.number;
+    const own = layout.blocks.filter((b) => b.page === i && b.tree);
+    if (!num || own.length !== 1 || own[0].tree!.k !== 'box' || own[0].box.h < pageH * 0.85) return false;
+    const texts = everyNode(own[0].tree!).filter((n) => n.k === 'text');
+    return texts.some((n) => bottom(n.box) > num.box.y && n.box.y < bottom(num.box));
+  };
+  const groups: { pages: number[]; key: string; bg: string; alone?: boolean }[] = [];
   for (const p of layout.pages) {
     const bg = bgKey(p.index);
     const key = `${bg}#${coverPages.has(p.index) ? '' : p.nav?.sig ?? ''}`;
-    if (groups.length && groups[groups.length - 1].key === key && !coverPages.has(p.index)) groups[groups.length - 1].pages.push(p.index);
-    else groups.push({ key, bg, pages: [p.index] });
+    // Página com a faixa na linha do número: seção própria (sem rodapé, ver abaixo).
+    const alone = coverPages.has(p.index) || textOnNumberLine(p.index);
+    if (groups.length && groups[groups.length - 1].key === key && !alone && !groups[groups.length - 1].alone) groups[groups.length - 1].pages.push(p.index);
+    else groups.push({ key, bg, pages: [p.index], alone });
   }
 
   // Área que o bloco ocupa de verdade — inclusive o que transborda a caixa
@@ -3300,6 +3436,8 @@ export const buildDocument = async ({ layout, fonts, assets, background, coverPa
   let headerImages: { image: ImageData; box: Box }[] = [];
   /** Capa: margem de baixo até o último texto (senão o "São Paulo/SP" do pé pula de página). */
   const coverBottom = new Map<number, number>();
+  // Seções cujo número de página vai no corpo (sem rodapé).
+  const numberInBody = new Set<number>();
   /** Bloco → onde vai o indicador dele se for destino de link (o título, senão o primeiro parágrafo). */
   const targets = new Map<string, PIR>();
   let pageOffsets: PageOffsets | null = null;
@@ -3397,17 +3535,40 @@ export const buildDocument = async ({ layout, fonts, assets, background, coverPa
         else if (n.k === 'box') n.kids.forEach(collect);
       };
       blocks.forEach((b) => collect(b.tree));
+      // Número da página da capa vai no corpo, no lugar dele, e a seção fica
+      // sem rodapé: o Word não deixa o corpo entrar na área do rodapé, e o
+      // texto que desce até a linha do número ("Apresentação · … | Sumário"
+      // ao lado do "06/128", AKAD 2306e183) ia sozinho pra folha seguinte —
+      // página fantasma com a arte do cabeçalho.
+      const footer = layout.pages[group.pages[0]]?.footer;
+      if (footer?.number && texts.length) {
+        texts.push(numberNode(footer.number));
+        if (footer.text) texts.push(footer.text);
+        numberInBody.add(gi);
+      }
       markStacks(texts);
       if (texts.length) {
         const top = pageTop(group.pages[0]);
         const cover = await renderRegion(texts, { x: pad.left, y: top + marginTop, w: pageW - pad.left - pad.right, h: pageH }, ctx);
         freezeLines(cover, false);
         body.push(...cover);
-        // Folga pro parágrafo da quebra de página caber ainda na capa.
-        coverBottom.set(gi, Math.max(0, top + pageH - bottom(union(texts)) - 8));
+        // Margem de baixo mínima: na capa tudo vem posto a partir do topo, e a
+        // margem só servia pra empurrar a última linha (o Word desenha cada
+        // linha uns pontos mais baixo que o Studio) pra uma folha em branco.
+        coverBottom.set(gi, Math.min(4, Math.max(0, top + pageH - bottom(union(texts)) - 8)));
       }
     } else {
       const newBackground = gi === 0 || groups[gi - 1].bg !== group.bg;
+      // Faixa do bloco na linha do número ("Definições · … | Sumário" ao lado
+      // do "13/128"): como na capa, o número entra no bloco, no lugar dele, e
+      // a seção fica sem rodapé — senão a faixa não cabia acima do rodapé e ia
+      // sozinha pra uma folha nova. Só se toda página da seção for assim.
+      const inlineNumber = group.pages.every(textOnNumberLine);
+      if (inlineNumber) {
+        numberInBody.add(gi);
+        // Sem rodapé, a faixa vai até o pé: margem de baixo mínima (como a capa).
+        coverBottom.set(gi, 4);
+      }
       for (let bi = 0; bi < blocks.length; bi++) {
         const block = blocks[bi];
         const page = layout.pages[block.page];
@@ -3415,7 +3576,14 @@ export const buildDocument = async ({ layout, fonts, assets, background, coverPa
         // tabela). Página com imagem de fundo: vale a cor da imagem ali embaixo.
         // Só página de cor lisa: fundo em imagem vai como foi salvo, sem adivinhar cor.
         const pageColor = page?.bgImage ? null : page?.bgColor ?? 'ffffff';
-        let tree = nestShapes(await solidify(pageColor ? stripSame(block.tree!, pageColor) : block.tree!, ctx));
+        const num = inlineNumber ? page?.footer?.number : undefined;
+        // Página com a arte no cabeçalho (decorOf): a moldura fica sem pintura e sem os círculos.
+        const art = decorPages.get(block.page);
+        const bare = (n: LayoutNode): LayoutNode =>
+          art?.frames.includes(n) && n.k === 'box' ? ({ ...n, fill: undefined, shadow: undefined, kids: n.kids.filter((k) => !art.decor.includes(k)).map(bare) } as LayoutNode) : n;
+        const plain = bare(block.tree!);
+        const source = num && plain.k === 'box' ? ({ ...plain, kids: [...plain.kids, numberNode(num)] } as LayoutNode) : plain;
+        let tree = nestShapes(await solidify(pageColor ? stripSame(source, pageColor) : source, ctx));
         // Logo solto no topo da primeira página da seção (Sumário, Quadro
         // resumo): vai pro cabeçalho; o título fica como texto na página.
         if (bi === 0 && newBackground) {
@@ -3487,8 +3655,30 @@ export const buildDocument = async ({ layout, fonts, assets, background, coverPa
         // útil — encolhe só as linhas sem texto (margens, vãos). Se passar
         // por pouco, o Word joga o resto numa página em branco.
         if (slide) {
-          const avail = pageH - marginTop - Math.max(0, pad.bottom - 20) - 16;
+          let avail = pageH - marginTop - (inlineNumber ? 4 : Math.max(0, pad.bottom - 20)) - 16;
+          // Número da página no pé: o Word não deixa o corpo entrar no
+          // rodapé — a área útil acaba em cima dele (capítulos da AKAD
+          // 2306e183: o slide cabia na margem mas não acima do "27/138").
+          const foot = page?.footer;
+          if (foot?.number && !inlineNumber) {
+            const footTop = Math.min(foot.number.box.y, foot.text ? foot.text.box.y : foot.number.box.y) - pageTop(block.page);
+            if (footTop > pageH / 2) avail = Math.min(avail, footTop - marginTop - 8);
+          }
           for (const item of placed) if (item.kind === 't') fitRows(item, avail);
+        }
+        // Abertura de capítulo (decorOf) corre em parágrafos e tabelas: a
+        // última linha da lista ia por baixo da faixa do rodapé no Studio, e
+        // no Word passava pra folha seguinte. A última tabela perde o vazio
+        // de baixo até o conteúdo acabar acima do rodapé (com a folga do slide).
+        const lastTable = art && [...placed].reverse().find((k): k is TIR => k.kind === 't');
+        if (art && lastTable) {
+          const top = pageTop(block.page);
+          const foot = page?.footer;
+          const footTop = foot?.number && !inlineNumber ? Math.min(foot.number.box.y, foot.text ? foot.text.box.y : foot.number.box.y) - top : pageH;
+          const limit = Math.min(pageH - Math.max(0, pad.bottom - 20) - 16, footTop - 8);
+          const content = everyNode(plain).filter((n) => !art.frames.includes(n) && n.box.h < pageH * 0.85);
+          const end = Math.max(...content.map((n) => bottom(n.box))) - top;
+          shrinkTail(lastTable, end - (limit - 32), true);
         }
         markHeadings(block, placed);
         const ps = allParagraphs(out);
@@ -3540,7 +3730,13 @@ export const buildDocument = async ({ layout, fonts, assets, background, coverPa
             ],
           })
         : new Paragraph({ spacing: { before: 0, after: 0, line: 240, lineRule: LineRuleType.AUTO }, run: { size: 2 }, children: [] });
-    const headerBg = bgParagraph(await background(group.pages[0]));
+    const decor = decorPages.get(group.pages[0]);
+    const decorPage = decor && layout.pages[group.pages[0]];
+    const headerBg = bgParagraph(
+      decor && decorPage
+        ? await ctx.assets.layers(group.pages[0], decor.frames.map((n) => n.id), decor.decor.map((n) => n.id), decorPage.box)
+        : await background(group.pages[0]),
+    );
     // Fundo de uma página só (abertura de anexo com a faixa grande): se o
     // conteúdo transbordar no Word, a página de transbordo leva o fundo da
     // página seguinte do Studio, não a faixa repetida.
@@ -3561,8 +3757,8 @@ export const buildDocument = async ({ layout, fonts, assets, background, coverPa
 
     const withFooter = group.pages.find((i) => layout.pages[i]?.footer?.number);
     useBodyMetrics(); // o rodapé já sai pronto aqui (depois de awaits)
-    const foot = withFooter !== undefined ? buildFooter(layout, withFooter, pad, ctx) : buildFooter(layout, -1, pad, ctx);
-    pageOffsets ??= foot.offsets;
+    const foot = withFooter !== undefined && !numberInBody.has(gi) ? buildFooter(layout, withFooter, pad, ctx) : buildFooter(layout, -1, pad, ctx);
+    pageOffsets ??= withFooter !== undefined ? pageNumbering(layout, withFooter) : null;
     const headerLogos = logosHere.map(({ image, box }) =>
       new Paragraph({
         spacing: { before: 0, after: 0, line: 240, lineRule: LineRuleType.AUTO },
