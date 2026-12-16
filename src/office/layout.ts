@@ -119,7 +119,8 @@ export type LayoutNode =
       /** Fundo do próprio número (selo), quando opaco. */
       autonumberFill?: { color: string; box: Box } | null;
     } & Deco)
-  | { k: 'img'; id: number; box: Box; src: string; abs?: boolean; radius?: number; clip?: Box }
+  /** blend: misturada com o que está atrás (mix-blend-mode) — fundo branco do arquivo some no Studio. */
+  | { k: 'img'; id: number; box: Box; src: string; abs?: boolean; radius?: number; clip?: Box; blend?: boolean }
   | { k: 'raster'; id: number; box: Box; abs?: boolean; clip?: Box }
   | ({ k: 'shape'; id: number; box: Box } & Deco)
   | ({
@@ -139,7 +140,8 @@ export type DocumentLayout = {
     bgColor: string | null;
     footer: {
       text: Extract<LayoutNode, { k: 'text' }> | null;
-      number: { text: string; format?: FooterNumberFormat; box: Box; style: Omit<Run, 't' | 'br' | 'link'>; align: string } | null;
+      /** ink: onde o texto do número está de fato (a caixa é mais larga e passa por cima do "Sumário"). */
+      number: { text: string; format?: FooterNumberFormat; box: Box; ink?: Box; style: Omit<Run, 't' | 'br' | 'link'>; align: string } | null;
     } | null;
     nav: { tree: LayoutNode; sig: string } | null;
   }[];

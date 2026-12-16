@@ -769,13 +769,55 @@ const obfuscate = (ttf: Buffer, guid: string): Uint8Array => {
   return out;
 };
 
+/**
+ * Entrelinha igual no Mac e no Windows: o Word do Windows mede a linha
+ * "Simples" pelas métricas win do OS/2; o do Mac, pelas hhea/typo (Poppins:
+ * 1,76 × 1,50). A entrelinha do docx é calculada pela win — a fonte embutida
+ * leva hhea e typo iguais à win, e o Mac desenha a mesma altura.
+ */
+export const sameLineMetrics = (ttf: Buffer): Buffer => {
+  const out = Buffer.from(ttf);
+  const n = out.readUInt16BE(4);
+  const dir = new Map<string, { at: number; off: number; len: number }>();
+  for (let i = 0; i < n; i++) {
+    const at = 12 + 16 * i;
+    dir.set(out.toString('latin1', at, at + 4), { at, off: out.readUInt32BE(at + 8), len: out.readUInt32BE(at + 12) });
+  }
+  const hhea = dir.get('hhea');
+  const os2 = dir.get('OS/2');
+  const head = dir.get('head');
+  if (!hhea || !os2 || !head || os2.len < 78) return ttf;
+  const winAscent = out.readUInt16BE(os2.off + 74);
+  const winDescent = out.readUInt16BE(os2.off + 76);
+  if (!winAscent || winAscent > 0x7fff || winDescent > 0x8000) return ttf;
+  out.writeInt16BE(winAscent, hhea.off + 4);
+  out.writeInt16BE(-winDescent, hhea.off + 6);
+  out.writeInt16BE(0, hhea.off + 8);
+  out.writeInt16BE(winAscent, os2.off + 68);
+  out.writeInt16BE(-winDescent, os2.off + 70);
+  out.writeInt16BE(0, os2.off + 72);
+  const sum = (off: number, len: number) => {
+    let s = 0;
+    for (let i = 0; i < len; i += 4) {
+      const b = (k: number) => (off + i + k < out.length && i + k < len ? out[off + i + k] : 0);
+      s = (s + ((b(0) << 24) | (b(1) << 16) | (b(2) << 8) | b(3))) >>> 0;
+    }
+    return s;
+  };
+  for (const t of [hhea, os2]) out.writeUInt32BE(sum(t.off, t.len), t.at + 4);
+  out.writeUInt32BE(0, head.off + 8);
+  out.writeUInt32BE(sum(head.off, head.len), head.at + 4);
+  out.writeUInt32BE((0xb1b0afba - sum(0, out.length + ((4 - (out.length % 4)) % 4))) >>> 0, head.off + 8);
+  return out;
+};
+
 export const embedFonts = async (files: Zippable, used: Set<Face>, baseUrl: string, signal?: AbortSignal): Promise<void> => {
   const byFamily = embeddableFamilies(used);
   if (byFamily.size === 0) return;
   const ttfs = new Map<Face, Buffer>();
   await Promise.all(
     [...byFamily.values()].flat().map(async (face) => {
-      ttfs.set(face, await untilAborted(loadFontFile(new URL(face.file!, baseUrl).href), signal));
+      ttfs.set(face, sameLineMetrics(await untilAborted(loadFontFile(new URL(face.file!, baseUrl).href), signal)));
     }),
   );
 

@@ -88,7 +88,8 @@ export const pageBackgrounds = (page: Page, layout: DocumentLayout, covers: Set<
     await page.evaluate(`(() => {
       const style = document.createElement('style');
       style.id = 'dx-cover';
-      style.textContent = '[data-dx-text], [data-dx-text] * { color: transparent !important; -webkit-text-fill-color: transparent !important; text-decoration-color: transparent !important; text-shadow: none !important; }';
+      // O rodapé do Studio (número "013/128", "Sumário") também: o Word põe o dele.
+      style.textContent = '[data-dx-text], [data-dx-text] *, [data-document-footer], [data-document-footer] * { color: transparent !important; -webkit-text-fill-color: transparent !important; text-decoration-color: transparent !important; text-shadow: none !important; }';
       document.head.appendChild(style);
     })()`);
     try {
@@ -121,12 +122,14 @@ export const pageBackgrounds = (page: Page, layout: DocumentLayout, covers: Set<
 };
 
 /** Diferença entre o número do Studio e a posição da página ("02/28" na 3ª página: -1). */
-export type PageOffsets = { current: number; total: number; format: FooterNumberFormat };
+export type PageOffsets = { current: number; total: number; format: FooterNumberFormat; digits: number };
 
 /** Numeração do rodapé da página: "01/12", "1" ou "Página 1 de 12" — o 1º número é a página, o 2º o total. */
 export const pageNumbering = (layout: DocumentLayout, pageIndex: number): PageOffsets | null => {
   const num = layout.pages[pageIndex]?.footer?.number;
   if (!num) return null;
-  const [current = pageIndex + 1, total = layout.pages.length] = (num.text.match(/\d+/g) ?? []).map(Number);
-  return { current: current - (pageIndex + 1), total: total - layout.pages.length, format: num.format ?? 'page-total' };
+  const parts = num.text.match(/\d+/g) ?? [];
+  const [current = pageIndex + 1, total = layout.pages.length] = parts.map(Number);
+  // Zeros à esquerda até os dígitos do total, como o Studio ("036/128").
+  return { current: current - (pageIndex + 1), total: total - layout.pages.length, format: num.format ?? 'page-total', digits: Math.max(2, parts[1]?.length ?? 2) };
 };
