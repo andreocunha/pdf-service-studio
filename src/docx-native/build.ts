@@ -1008,10 +1008,34 @@ const fitRows = (t: TIR, avail: number) => {
   // encolhe (o texto do Word é um pouco maior e o slide transbordava).
   const last = t.rows[t.rows.length - 1];
   for (const c of last?.cells ?? []) if (c.margins && c.margins[2] > 8) c.margins = [c.margins[0], c.margins[1], Math.max(8, c.margins[2] - 24), c.margins[3]];
+  const hasText = (r: TIR['rows'][number]) => r.cells.some((c) => allParagraphs(c.children).some((p) => p.runs.some((x) => x.kind === 'text')));
+  // Linhas vazias no fim do slide são só o respiro até o pé da folha:
+  // encolhem primeiro, com folga a mais (o Word desenha as linhas de texto
+  // alguns pontos mais altas; 16px não bastava e a última linha ia sozinha
+  // pra uma folha em branco — AKAD 2306e183), sem mexer no resto.
+  let spare = t.rows.reduce((a, r) => a + (r.height ?? 0), 0) - (avail - 32);
+  for (let i = t.rows.length - 1; i > 0 && spare > 0; i--) {
+    const r = t.rows[i];
+    // Cor de fundo pode encolher (enfeite que desce até o pé da folha); imagem não.
+    if (r.cells.some((c) => c.backdrop)) break;
+    const cut = Math.min(spare, Math.max(0, (r.height ?? 0) - 2));
+    if (hasText(r)) {
+      // Texto em cima e vazio embaixo (último card do slide, 2306e183): a
+      // altura vira "pelo menos" menor — o Word nunca corta o texto, só tira
+      // o vazio. Texto centralizado/embaixo subiria: fica como está.
+      if (r.cells.some((c) => c.vAlign && c.vAlign !== 'top')) break;
+      r.height = (r.height ?? 0) - cut;
+      r.exact = false;
+      break;
+    }
+    r.height = (r.height ?? 0) - cut;
+    r.exact = true;
+    spare -= cut;
+  }
   const total = t.rows.reduce((a, r) => a + (r.height ?? 0), 0);
   let excess = total - avail;
   if (excess <= 0) return;
-  const textless = t.rows.filter((r) => !r.cells.some((c) => allParagraphs(c.children).some((p) => p.runs.some((x) => x.kind === 'text'))));
+  const textless = t.rows.filter((r) => !hasText(r));
   const room = textless.reduce((a, r) => a + Math.max(0, (r.height ?? 0) - 2), 0);
   const k = room ? Math.min(1, excess / room) : 0;
   for (const r of textless) {
@@ -3300,6 +3324,8 @@ export const buildDocument = async ({ layout, fonts, assets, background, coverPa
   let headerImages: { image: ImageData; box: Box }[] = [];
   /** Capa: margem de baixo até o último texto (senão o "São Paulo/SP" do pé pula de página). */
   const coverBottom = new Map<number, number>();
+  // Capas cujo número de página vai no corpo (seção sem rodapé).
+  const numberInBody = new Set<number>();
   /** Bloco → onde vai o indicador dele se for destino de link (o título, senão o primeiro parágrafo). */
   const targets = new Map<string, PIR>();
   let pageOffsets: PageOffsets | null = null;
@@ -3397,14 +3423,34 @@ export const buildDocument = async ({ layout, fonts, assets, background, coverPa
         else if (n.k === 'box') n.kids.forEach(collect);
       };
       blocks.forEach((b) => collect(b.tree));
+      // Número da página da capa vai no corpo, no lugar dele, e a seção fica
+      // sem rodapé: o Word não deixa o corpo entrar na área do rodapé, e o
+      // texto que desce até a linha do número ("Apresentação · … | Sumário"
+      // ao lado do "06/128", AKAD 2306e183) ia sozinho pra folha seguinte —
+      // página fantasma com a arte do cabeçalho.
+      const footer = layout.pages[group.pages[0]]?.footer;
+      if (footer?.number && texts.length) {
+        const num = footer.number;
+        texts.push({
+          k: 'text',
+          id: -1,
+          box: num.box,
+          paras: [{ align: num.align, lineHeight: num.box.h, fontSize: num.style.size, runs: [{ ...num.style, t: PAGE_FIELD, link: null, width: num.box.w, lines: 1 }], list: null, first: num.box.y, last: num.box.y }],
+          abs: false,
+        } as unknown as LayoutNode);
+        if (footer.text) texts.push(footer.text);
+        numberInBody.add(gi);
+      }
       markStacks(texts);
       if (texts.length) {
         const top = pageTop(group.pages[0]);
         const cover = await renderRegion(texts, { x: pad.left, y: top + marginTop, w: pageW - pad.left - pad.right, h: pageH }, ctx);
         freezeLines(cover, false);
         body.push(...cover);
-        // Folga pro parágrafo da quebra de página caber ainda na capa.
-        coverBottom.set(gi, Math.max(0, top + pageH - bottom(union(texts)) - 8));
+        // Margem de baixo mínima: na capa tudo vem posto a partir do topo, e a
+        // margem só servia pra empurrar a última linha (o Word desenha cada
+        // linha uns pontos mais baixo que o Studio) pra uma folha em branco.
+        coverBottom.set(gi, Math.min(4, Math.max(0, top + pageH - bottom(union(texts)) - 8)));
       }
     } else {
       const newBackground = gi === 0 || groups[gi - 1].bg !== group.bg;
@@ -3487,7 +3533,15 @@ export const buildDocument = async ({ layout, fonts, assets, background, coverPa
         // útil — encolhe só as linhas sem texto (margens, vãos). Se passar
         // por pouco, o Word joga o resto numa página em branco.
         if (slide) {
-          const avail = pageH - marginTop - Math.max(0, pad.bottom - 20) - 16;
+          let avail = pageH - marginTop - Math.max(0, pad.bottom - 20) - 16;
+          // Número da página no pé: o Word não deixa o corpo entrar no
+          // rodapé — a área útil acaba em cima dele (capítulos da AKAD
+          // 2306e183: o slide cabia na margem mas não acima do "27/138").
+          const foot = page?.footer;
+          if (foot?.number) {
+            const footTop = Math.min(foot.number.box.y, foot.text ? foot.text.box.y : foot.number.box.y) - pageTop(block.page);
+            if (footTop > pageH / 2) avail = Math.min(avail, footTop - marginTop - 8);
+          }
           for (const item of placed) if (item.kind === 't') fitRows(item, avail);
         }
         markHeadings(block, placed);
@@ -3561,8 +3615,8 @@ export const buildDocument = async ({ layout, fonts, assets, background, coverPa
 
     const withFooter = group.pages.find((i) => layout.pages[i]?.footer?.number);
     useBodyMetrics(); // o rodapé já sai pronto aqui (depois de awaits)
-    const foot = withFooter !== undefined ? buildFooter(layout, withFooter, pad, ctx) : buildFooter(layout, -1, pad, ctx);
-    pageOffsets ??= foot.offsets;
+    const foot = withFooter !== undefined && !numberInBody.has(gi) ? buildFooter(layout, withFooter, pad, ctx) : buildFooter(layout, -1, pad, ctx);
+    pageOffsets ??= withFooter !== undefined ? pageNumbering(layout, withFooter) : null;
     const headerLogos = logosHere.map(({ image, box }) =>
       new Paragraph({
         spacing: { before: 0, after: 0, line: 240, lineRule: LineRuleType.AUTO },

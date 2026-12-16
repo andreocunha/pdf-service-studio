@@ -125,8 +125,10 @@ export const renderNativeDocx = async (args: {
     args.signal?.throwIfAborted();
     const packed = await Packer.toBuffer(doc);
     const files = unzipSync(new Uint8Array(packed)) as Zippable;
-    for (const path of Object.keys(files).filter((p) => /^word\/(header|footer)\d+\.xml$/.test(p))) {
-      files[path] = strToU8(pageFields(strFromU8(files[path] as Uint8Array), pageOffsets));
+    for (const path of Object.keys(files).filter((p) => /^word\/(header\d+|footer\d+|document)\.xml$/.test(p))) {
+      // O corpo só tem número na capa com o rodapé dentro dela (build.ts).
+      const xml = strFromU8(files[path] as Uint8Array);
+      if (xml.includes(PAGE_FIELD)) files[path] = strToU8(pageFields(xml, pageOffsets));
     }
     // Padrão da equipe: controle de órfãs/viúvas ligado e nada de "manter
     // com o próximo" (ele jogava cards inteiros pra página seguinte quando o
