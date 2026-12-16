@@ -175,8 +175,20 @@ const OFFICE_CONTENT_TYPE: Record<OfficeFormat, string> = {
  */
 const DOCX_FONTS_BUDGET_MS = 20_000;
 
-/** Tempo máximo do Word/PowerPoint nativo antes de cair no iLovePDF. */
-const OFFICE_NATIVE_BUDGET_MS = Number(process.env.OFFICE_NATIVE_BUDGET_MS ?? process.env.DOCX_NATIVE_BUDGET_MS ?? 90_000);
+/**
+ * Tempo máximo do Word/PowerPoint nativo antes de cair no iLovePDF. Até ler o
+ * layout: a base. Lido o layout (sabe-se o número de páginas), o prazo passa a
+ * ser contado dali: o tempo por página, até o teto — nunca menos que o que
+ * ainda restava. Com o prazo fixo de 90s, documento de 100+ páginas (~1 min
+ * num Mac, ~2× isso no Railway) caía sempre no iLovePDF, sem o padrão da Lex.
+ */
+const envMs = (name: string, fallback: number): number => {
+  const value = Number(process.env[name]);
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+};
+const OFFICE_NATIVE_BUDGET_MS = envMs('OFFICE_NATIVE_BUDGET_MS', envMs('DOCX_NATIVE_BUDGET_MS', 90_000));
+const OFFICE_NATIVE_MS_PER_PAGE = envMs('OFFICE_NATIVE_MS_PER_PAGE', 1_500);
+const OFFICE_NATIVE_MAX_BUDGET_MS = envMs('OFFICE_NATIVE_MAX_BUDGET_MS', 600_000);
 
 const withRealFonts = async (docx: Buffer, pdf: Buffer, documentId: string): Promise<Buffer> => {
   const t0 = Date.now();
@@ -241,22 +253,43 @@ const sendOfficeFile = async (
   // falha cai na conversão do iLovePDF abaixo — o download nunca fica sem arquivo.
   if ((format === 'docx' ? config.docxEngine : config.pptxEngine) === 'native') {
     const t0 = Date.now();
+    let pages: number | undefined;
+    let deadline = t0 + OFFICE_NATIVE_BUDGET_MS;
     try {
       // Limite de tempo: passou disso, entrega o iLovePDF em vez de deixar o
       // usuário esperando (o nativo é cancelado).
       let timer: NodeJS.Timeout | undefined;
+      let fail: (err: Error) => void = () => undefined;
       const abort = new AbortController();
+      const arm = () => {
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          abort.abort(); // fecha a página do nativo: ele para em vez de seguir disputando o Chromium
+          fail(new Error(`${format} native timed out after ${Date.now() - t0}ms (${pages ?? '?'} pages)`));
+        }, Math.max(0, deadline - Date.now()));
+      };
       const render = format === 'docx' ? renderNativeDocx : renderNativePptx;
       const { buffer, title } = await Promise.race([
-        render({ documentId: authed.documentId, workspaceId: authed.workspaceId, appUrl: config.renderBaseUrl, signal: abort.signal }),
+        render({
+          documentId: authed.documentId,
+          workspaceId: authed.workspaceId,
+          appUrl: config.renderBaseUrl,
+          signal: abort.signal,
+          onLayout: (count) => {
+            pages = count;
+            const sized = Date.now() + Math.min(OFFICE_NATIVE_MAX_BUDGET_MS, count * OFFICE_NATIVE_MS_PER_PAGE);
+            if (sized > deadline && !abort.signal.aborted) {
+              deadline = sized;
+              arm();
+            }
+          },
+        }),
         new Promise<never>((_, reject) => {
-          timer = setTimeout(() => {
-            abort.abort(); // fecha a página do nativo: ele para em vez de seguir disputando o Chromium
-            reject(new Error(`${format} native timed out after ${OFFICE_NATIVE_BUDGET_MS}ms`));
-          }, OFFICE_NATIVE_BUDGET_MS);
+          fail = reject;
+          arm();
         }),
       ]).finally(() => clearTimeout(timer));
-      logger.info({ documentId: authed.documentId, elapsedMs: Date.now() - t0, bytes: buffer.length }, `${format} native`);
+      logger.info({ documentId: authed.documentId, elapsedMs: Date.now() - t0, bytes: buffer.length, pages, budgetMs: deadline - t0 }, `${format} native`);
       const clean = cleanTitle(title);
       reply
         .code(200)
@@ -266,7 +299,7 @@ const sendOfficeFile = async (
         .send(buffer);
       return;
     } catch (err) {
-      logger.warn({ documentId: authed.documentId, err, elapsedMs: Date.now() - t0 }, `${format} native failed — falling back to iLovePDF`);
+      logger.warn({ documentId: authed.documentId, err, elapsedMs: Date.now() - t0, pages, budgetMs: deadline - t0 }, `${format} native failed — falling back to iLovePDF`);
     }
   }
 

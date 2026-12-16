@@ -84,26 +84,44 @@ const solidPng = (hex: string): ImageData => {
   return { data, type: 'png' };
 };
 
-export const renderNativeDocx = async (args: { documentId: string; workspaceId: string; appUrl: string; signal?: AbortSignal }): Promise<{ buffer: Buffer; title: string }> => {
+export const renderNativeDocx = async (args: {
+  documentId: string;
+  workspaceId: string;
+  appUrl: string;
+  signal?: AbortSignal;
+  /** Layout lido: quantas páginas (o /docx e o /pptx esticam o prazo para documento grande). */
+  onLayout?: (pages: number) => void;
+}): Promise<{ buffer: Buffer; title: string }> => {
   const fonts = await loadFontResolver(args.appUrl);
-  return withRenderPage(args, async ({ page, meta }) => {
+  const built = await withRenderPage(args, async ({ page, meta }) => {
     const layout = withoutGlass(await readLayout(page, meta));
+    args.onLayout?.(layout.pages.length);
     // Nitidez das capturas (capa, ícones): só a densidade muda, o layout não.
     await page.setViewport({ width: meta.pageWidthPx, height: meta.pageHeightPx, deviceScaleFactor: SCALE });
     const assets = makeAssets(page, args.signal);
     const covers = coverPagesOf(layout);
-
-    // Página de cor lisa (sem imagem de fundo): a cor vai como imagem no
-    // cabeçalho, igual ao fundo em imagem — o Word não tem cor por página, e
-    // as caixas brancas em cima dela sumiam na página branca.
-    const pageArt = pageBackgrounds(page, layout, covers, assets);
-    const background = async (index: number) => {
-      const art = await pageArt(index);
-      const color = layout.pages[index]?.bgColor;
-      return art ?? (color && color !== 'ffffff' ? solidPng(color) : null);
-    };
-
-    const { doc, used, pageOffsets, rounds } = await buildDocument({ layout, fonts, assets, background, coverPages: covers });
+    const stopWarm = assets.warm(layout, covers);
+    try {
+      // Página de cor lisa (sem imagem de fundo): a cor vai como imagem no
+      // cabeçalho, igual ao fundo em imagem — o Word não tem cor por página, e
+      // as caixas brancas em cima dela sumiam na página branca.
+      const pageArt = pageBackgrounds(page, layout, covers, assets);
+      await pageArt.prepare();
+      const background = async (index: number) => {
+        const art = await pageArt(index);
+        const color = layout.pages[index]?.bgColor;
+        return art ?? (color && color !== 'ffffff' ? solidPng(color) : null);
+      };
+      const built = await buildDocument({ layout, fonts, assets, background, coverPages: covers });
+      return { ...built, title: meta.title ?? 'document' };
+    } finally {
+      stopWarm();
+    }
+  });
+  // Daqui em diante o Chromium não é mais usado: a página já fechou e a
+  // memória dela volta antes do empacotamento (o pico de um documento grande).
+  {
+    const { doc, used, pageOffsets, rounds, title } = built;
     args.signal?.throwIfAborted();
     const packed = await Packer.toBuffer(doc);
     const files = unzipSync(new Uint8Array(packed)) as Zippable;
@@ -151,6 +169,6 @@ export const renderNativeDocx = async (args: { documentId: string; workspaceId: 
     }
     await embedFonts(files, used, `${args.appUrl}/word-fonts/`, args.signal);
     args.signal?.throwIfAborted();
-    return { buffer: Buffer.from(zipSync(files, { level: 6 })), title: meta.title ?? 'document' };
-  });
+    return { buffer: Buffer.from(zipSync(files, { level: 6 })), title };
+  }
 };
