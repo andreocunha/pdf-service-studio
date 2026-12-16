@@ -29,6 +29,8 @@ import {
   LineRuleType,
   Paragraph,
   SectionType,
+  Tab,
+  TabStopType,
   Table,
   TableCell,
   TableLayoutType,
@@ -86,6 +88,7 @@ export type RoundShape = {
 type RunIR =
   | { kind: 'text'; text: string; run: Run; face: Face | null; spacing?: number }
   | { kind: 'br' }
+  | { kind: 'tab' }
   | { kind: 'img'; image: ImageData; w: number; h: number };
 type PIR = {
   kind: 'p';
@@ -102,7 +105,8 @@ type PIR = {
   line?: { value: number; rule: 'auto' | 'exact' | 'atLeast' };
   numbering?: { ref: string; level: number; instance?: number };
   bookmark?: string;
-  borderBottom?: Stroke;
+  /** `space`: vão do texto até a linha (px; o Word vai até 31pt). */
+  borderBottom?: Stroke & { space?: number };
   borderTop?: Stroke;
   /** Barra à esquerda (`space`: vão até o texto; `inner`: padding de cima/baixo dentro dela, px). */
   borderLeft?: Stroke & { space: number; inner: [number, number] };
@@ -116,10 +120,14 @@ type PIR = {
   tiny?: boolean;
   /** Sombreamento do parágrafo (fundo do selo do número). */
   shade?: string;
+  /** Caixa do parágrafo (quadro pintado dentro de um card): borda nos quatro lados, vão até o texto em px (cima, direita, baixo, esquerda). */
+  box?: { pad: [number, number, number, number]; line: Stroke };
   /** Parágrafo-vão que cresce: tamanho da fonte da marca (meio-ponto). */
   grow?: number;
   /** Linha em branco no estilo Normal (fonte e entrelinha do corpo de texto): o espaço entre tópicos. */
   blank?: boolean;
+  /** Espaçador entre dois blocos: a cor da página embaixo dele (vira linha dessa cor se as tabelas em volta se juntarem); 'art' = imagem de fundo. */
+  under?: string;
   /** Estilo-marcador trocado no index.ts (abre/fecha a forma arredondada). */
   marker?: string;
   /** Âncora da forma arredondada atrás da célula (plano B, round.ts). */
@@ -128,6 +136,10 @@ type PIR = {
   frozen?: boolean;
   /** Entrelinha do Studio (px) do parágrafo de várias linhas: a fixa da capa usa ela. */
   studio?: number;
+  /** Texto que no Studio ficou numa linha só. */
+  single?: boolean;
+  /** Paradas de tabulação à esquerda (px, da borda da área do texto). */
+  tabs?: number[];
 };
 type CellIR = {
   width: number;
@@ -329,9 +341,12 @@ const flattenGrid = (t: TIR): TIR => {
     // Tabela deslocada pra baixo dentro da célula (espaçador antes) perderia o deslocamento.
     const lead = c.children[0];
     if (lead?.kind === 'p' && lead.spacer !== undefined && lead.spacer >= 1) return null;
-    if (real.length !== 1 || real[0].kind !== 't' || painted(c) || c.vmerge) return null;
+    if (real.length !== 1 || real[0].kind !== 't' || (painted(c) && !edgeOnly(c)) || c.vmerge) return null;
     return real[0];
   };
+  // Célula só com linha em cima/embaixo (o fio de 1px no pé da linha do
+  // tempo): achata igual, e a linha passa pras células da ponta de dentro.
+  const edgeOnly = (c: CellIR) => !c.fill && !c.backdrop && !c.round && !c.notch && !c.borders?.left && !c.borders?.right;
   const nested = outer.cells.map(nestedOf);
   const n = nested.find(Boolean)?.rows.length;
   if (!n || nested.some((x) => x && x.rows.length !== n)) return t;
@@ -372,6 +387,10 @@ const flattenGrid = (t: TIR): TIR => {
       const cells = xr.cells.map((k) => ({ ...k, margins: k.margins ? [...k.margins] as CellIR['margins'] : undefined }));
       padRow(cells, left, 'left', c.fill);
       padRow(cells, right, 'right', c.fill);
+      for (const side of ['top', 'bottom'] as const) {
+        const line = c.borders?.[side];
+        if (line && r === (side === 'top' ? 0 : x.rows.length - 1)) for (const k of cells) if (!k.borders?.[side]) k.borders = { ...k.borders, [side]: line };
+      }
       rows[r].cells.push(...cells);
     });
   });
@@ -598,16 +617,78 @@ const liftTitle = (t: TIR): OutIR[] => {
   const c = content[0];
   if (!c.children.every((k) => k.kind === 'p')) return [t];
   const offset = t.indent + first.cells.slice(0, first.cells.indexOf(c)).reduce((a, x) => a + x.width, 0) + (c.margins?.[3] ?? 0);
-  const ps = (c.children as PIR[]).map((p) => ({ ...p, indentLeft: (p.indentLeft ?? 0) + offset }));
+  const ps = (c.children as PIR[]).map((p) => ({ ...p, indentLeft: (p.indentLeft ?? 0) + offset, tabs: p.tabs?.map((x) => x + offset) }));
   return [...ps, { ...t, rows: t.rows.slice(1) }];
 };
 
-const mergeTables = (items: OutIR[]): OutIR[] => {
+/**
+ * Título de tópico montado em linha — ícone pequeno, número, título em letra
+ * maior, sem fundo nem borda ("▸ 3 O conceito…"): um parágrafo só, com
+ * tabulação nas posições do Studio e recuo deslocado (o título que quebra
+ * alinha no começo dele). Era uma tabela de três células dentro do card
+ * (time de projetos, dez/2026: "tabelas dentro de tabelas").
+ */
+const inlineRow = (t: TIR, nested: boolean): OutIR => {
+  if (t.rows.length !== 1 || t.rows[0].cells.length < 2) return t;
+  const cells = t.rows[0].cells;
+  if (cells.some((c) => painted(c) || c.round || c.vmerge || c.notch)) return t;
+  const parts: { p: PIR; x: number; before: number; after: number }[] = [];
+  let x = t.indent;
+  for (const c of cells) {
+    const isGap = (k: OutIR): boolean => loneSpacer(k);
+    const content = c.children.filter((k) => !isGap(k));
+    const k = content[0];
+    if (content.length > 1 || (k && k.kind !== 'p')) return t;
+    const p = k?.kind === 'p' ? k : undefined;
+    if (p) {
+      if (p.numbering || p.bookmark || p.borderLeft || p.borderTop || p.borderBottom || p.back || p.marker || p.frozen || p.blank || !p.runs.length) return t;
+      if (p.align && p.align !== 'left') return t;
+      const at = c.children.indexOf(p);
+      const gaps = (ks: OutIR[]) => ks.reduce((a, k) => a + (k as PIR).spacer!, 0);
+      parts.push({ p, x: x + (c.margins?.[3] ?? 0) + (p.indentLeft ?? 0), before: (c.margins?.[0] ?? 0) + gaps(c.children.slice(0, at)), after: (c.margins?.[2] ?? 0) + gaps(c.children.slice(at + 1)) });
+    }
+    x += c.width;
+  }
+  const image = (p: PIR) => p.runs.every((r) => r.kind === 'img' && r.w <= 24 && r.h <= 24);
+  const size = (p: PIR) => Math.max(0, ...p.runs.map((r) => (r.kind === 'text' ? r.run.size : 0)));
+  const last = parts[parts.length - 1];
+  const chars = (p: PIR) => p.runs.reduce((a, r) => a + (r.kind === 'text' ? r.text.trim().length : 0), 0);
+  // Item de menu dentro de um card ("01 | Para que serve…"): número curto e
+  // o título ao lado. Só aninhado — as linhas do Sumário no corpo continuam
+  // tabela (padrão da equipe).
+  const numbered = nested && parts.length === 2 && !image(parts[0].p) && parts[0].p.single && chars(parts[0].p) <= 3 && chars(last.p) > 3 && !image(last.p);
+  if (!numbered) {
+    if (parts.length < 2 || parts.length > 3 || !image(parts[0].p) || image(last.p)) return t;
+    // Só o último pode quebrar linha; os outros cabem numa (número, ícone).
+    if (parts.slice(1, -1).some((q) => !q.p.single || image(q.p))) return t;
+    // Título: a letra maior da linha é a do último e passa do corpo.
+    if (size(last.p) < 1.2 * (bodyHalf / 1.5) || parts.slice(1, -1).some((q) => size(q.p) > size(last.p))) return t;
+  }
+  const runs: RunIR[] = parts.flatMap((q, i) => (i ? [{ kind: 'tab' } as RunIR, ...q.p.runs] : q.p.runs));
+  return {
+    ...last.p,
+    runs,
+    indentLeft: last.x,
+    hanging: last.x - parts[0].x,
+    tabs: parts.slice(1).map((q) => q.x),
+    indentRight: (last.p.indentRight ?? 0) + (cells[cells.length - 1].margins?.[1] ?? 0),
+    spaceBefore: last.before + (last.p.spaceBefore ?? 0),
+    spaceAfter: last.after + (last.p.spaceAfter ?? 0),
+    single: undefined,
+  };
+};
+
+const mergeTables = (items: OutIR[], nested = false): OutIR[] => {
   const out: OutIR[] = [];
   for (let item of items) {
     if (item.kind === 't') {
-      item.rows.forEach((r) => r.cells.forEach((c) => (c.children = mergeTables(c.children))));
-      item = inlineCells(unwrap(flattenGrid(unwrap(item))));
+      item.rows.forEach((r) => r.cells.forEach((c) => (c.children = mergeTables(c.children, true))));
+      const row: OutIR = inlineRow(inlineCells(unwrap(flattenGrid(unwrap(item)))), nested);
+      if (row.kind === 'p') {
+        out.push(row);
+        continue;
+      }
+      item = row;
     }
     const prev = out[out.length - 1];
     const prev2 = out[out.length - 2];
@@ -701,6 +782,147 @@ const fit = (items: OutIR[], width: number): void => {
  * uma um bloco): uma tabela só, uma linha cada. Só entre estruturas com
  * espaço visível fica a linha em branco digitável (separate).
  */
+/** Parágrafo que pode levar o vão como espaço antes/depois (texto ou imagem, sem borda nem âncora). */
+const takesGap = (k: OutIR | undefined): k is PIR =>
+  k?.kind === 'p' && k.spacer === undefined && !k.blank && !k.frozen && !k.back && !k.marker && (k.runs.length > 0 || Boolean(k.numbering)) && !k.borderLeft && !k.borderTop && !k.borderBottom;
+const loneSpacer = (k: OutIR | undefined): k is PIR => k?.kind === 'p' && k.spacer !== undefined && !k.runs.length && !k.bookmark && !k.pageBreakBefore && !k.frozen;
+
+/**
+ * Tabelinha de uma célula só com texto e uma linha embaixo, da largura toda
+ * ("Guarde esse ponto" com o fio embaixo, dentro do card): o texto sai como
+ * parágrafo com borda inferior, o padding vira o vão até a linha. Era tabela
+ * dentro de tabela (time de projetos, dez/2026).
+ */
+const ruledText = (items: OutIR[], width: number): OutIR[] =>
+  items.flatMap((k): OutIR[] => {
+    if (k.kind !== 't' || k.rows.length !== 1 || k.rows[0].cells.length !== 1) return [k];
+    const c = k.rows[0].cells[0];
+    const b = c.borders;
+    if (c.fill || c.backdrop || c.round || c.notch || c.vmerge || !b?.bottom || b.top || b.left || b.right) return [k];
+    const [mt, mr, mb, ml] = c.margins ?? [0, 0, 0, 0];
+    if (Math.abs(k.indent) > 2 || Math.abs(k.width - width) > 4 || mr > 2 || ml > 2) return [k];
+    if (!c.children.every((x) => x.kind === 'p' && !x.borderBottom && !x.borderTop && !x.borderLeft && !x.back && !x.marker && !x.frozen)) return [k];
+    const ps = (c.children as PIR[]).map((p) => ({ ...p, indentLeft: (p.indentLeft ?? 0) + k.indent + ml, indentRight: (p.indentRight ?? 0) + mr, tabs: p.tabs?.map((x) => x + k.indent + ml) }));
+    let top = mt;
+    while (ps.length && loneSpacer(ps[0])) top += ps.shift()!.spacer!;
+    let under = mb;
+    while (ps.length && loneSpacer(ps[ps.length - 1])) under += ps.pop()!.spacer!;
+    const first = ps[0];
+    const last = ps[ps.length - 1];
+    if (!first || !takesGap(first) || !takesGap(last) || under > 40) return [k];
+    first.spaceBefore = (first.spaceBefore ?? 0) + top;
+    last.borderBottom = { ...b.bottom, space: under + (last.spaceAfter ?? 0) };
+    last.spaceAfter = 0;
+    return ps;
+  });
+
+/**
+ * Quadro pintado só com um parágrafo de texto, dentro de um card de outra
+ * cor ("O que acontece: …" branco no card cinza): parágrafo com
+ * sombreamento e borda nos quatro lados — a borda da cor do quadro (ou a do
+ * Studio) com o padding como vão até o texto. Era tabela dentro de tabela.
+ */
+const boxedText = (items: OutIR[], width: number, under?: string): OutIR[] =>
+  items.flatMap((k): OutIR[] => {
+    if (k.kind !== 't' || k.rows.length !== 1 || k.rows[0].cells.length !== 1) return [k];
+    const c = k.rows[0].cells[0];
+    if (!c.fill || c.fill === under || c.backdrop || c.round || c.notch || c.vmerge) return [k];
+    const sides = c.borders ? (['top', 'right', 'bottom', 'left'] as const).map((s) => c.borders![s]) : [];
+    const line = sides[0];
+    if (c.borders && !(line && sides.every((x) => x && x.w === line.w && x.color === line.color && x.style === line.style))) return [k];
+    const isGap = (x: OutIR): boolean => loneSpacer(x);
+    const ps = c.children.filter((x) => !isGap(x));
+    const p = ps[0];
+    if (ps.length !== 1 || p.kind !== 'p' || !takesGap(p) || p.numbering || p.shade || (p.align && p.align !== 'left' && p.align !== 'both')) return [k];
+    const at = c.children.indexOf(p);
+    const gaps = (xs: OutIR[]) => xs.reduce((a, x) => a + ((x as PIR).spacer ?? 0), 0);
+    const [mt, mr, mb, ml] = c.margins ?? [0, 0, 0, 0];
+    const pad: [number, number, number, number] = [mt + gaps(c.children.slice(0, at)) + (p.spaceBefore ?? 0), mr, mb + gaps(c.children.slice(at + 1)) + (p.spaceAfter ?? 0), ml];
+    if (pad.some((x) => x > 41) || k.indent < -0.5 || k.indent + k.width > width + 4) return [k];
+    const bw = line ? line.w : 0.5;
+    return [
+      {
+        ...p,
+        shade: c.fill,
+        box: { pad, line: line ?? { w: 0.5, color: c.fill } },
+        indentLeft: k.indent + bw + ml + (p.indentLeft ?? 0),
+        tabs: p.tabs?.map((x) => x + k.indent + bw + ml),
+        indentRight: Math.max(0, width - k.indent - k.width) + bw + mr + (p.indentRight ?? 0),
+        spaceBefore: 0,
+        spaceAfter: 0,
+      },
+    ];
+  });
+
+/** Espaçadores de célula encostados num parágrafo de texto viram espaço antes (do de baixo) ou depois (do de cima). */
+const foldSpacers = (items: OutIR[]): OutIR[] => {
+  const out: OutIR[] = items.map((k) => (k.kind === 'p' ? { ...k } : k));
+  for (let i = 0; i < out.length; i++) {
+    const k = out[i];
+    if (!loneSpacer(k)) continue;
+    const next = out[i + 1];
+    const prev = out[i - 1];
+    // Linha só embaixo (título com fio): o espaço antes fica acima do texto, a linha não mexe.
+    const ruled = next?.kind === 'p' && next.borderBottom && takesGap({ ...next, borderBottom: undefined });
+    if (takesGap(next) || ruled) (next as PIR).spaceBefore = ((next as PIR).spaceBefore ?? 0) + k.spacer!;
+    else if (takesGap(prev)) prev.spaceAfter = (prev.spaceAfter ?? 0) + k.spacer!;
+    else continue;
+    out.splice(i--, 1);
+  }
+  // Célula só de vãos (coluna de enchimento): um espaçador só, da soma.
+  if (out.length > 1 && out.every(loneSpacer)) return [spacer(out.reduce((a, k) => a + (k as PIR).spacer!, 0))];
+  return out;
+};
+
+/**
+ * Mesma grade de colunas (a última linha de `a` e as de `b`), sem nada que a
+ * junção estrague: mesclas, arte ancorada, card arredondado, linha já
+ * desenhada embaixo de `a`. Divisa entre duas células sem pintura que caiu
+ * noutro lugar (o vão entre o título e a descrição ficou na margem direita de
+ * uma e na esquerda da outra, conforme o texto quebra ou não) é acertada: o
+ * vão passa de uma margem pra outra e o texto fica onde estava.
+ */
+const sameGrid = (a: TIR, b: TIR) => {
+  const last = a.rows[a.rows.length - 1];
+  const near2 = (x: number, y: number) => Math.abs(x - y) <= 2;
+  const fixed = (c: CellIR) => !c.vmerge && !c.backdrop && !c.round;
+  if (!near2(a.indent, b.indent) || !near2(a.width, b.width) || !last.cells.every((c) => fixed(c) && !c.borders?.bottom)) return false;
+  const moves: (() => void)[] = [];
+  for (const r of b.rows) {
+    if (r.cells.length !== last.cells.length || !r.cells.every(fixed)) return false;
+    let edgeA = 0;
+    let edgeB = 0;
+    // Larguras já com os acertos das divisas anteriores.
+    const widths = r.cells.map((c) => c.width);
+    for (let i = 0; i < r.cells.length - 1; i++) {
+      edgeA += last.cells[i].width;
+      edgeB += widths[i];
+      const d = edgeA - edgeB;
+      if (Math.abs(d) <= 2) continue;
+      const [l, rt] = [r.cells[i], r.cells[i + 1]];
+      if (painted(l) || painted(rt) || painted(last.cells[i]) || painted(last.cells[i + 1])) return false;
+      // Quem cede o espaço tem que ter essa folga de margem.
+      const giver = d < 0 ? (l.margins?.[1] ?? 0) : (rt.margins?.[3] ?? 0);
+      if (giver < Math.abs(d) - 0.5) return false;
+      moves.push(() => {
+        const ml: [number, number, number, number] = [...(l.margins ?? [0, 0, 0, 0])];
+        const mr: [number, number, number, number] = [...(rt.margins ?? [0, 0, 0, 0])];
+        ml[1] = Math.max(0, ml[1] + d);
+        mr[3] = Math.max(0, mr[3] - d);
+        l.margins = ml;
+        rt.margins = mr;
+        l.width += d;
+        rt.width -= d;
+      });
+      widths[i] += d;
+      widths[i + 1] -= d;
+      edgeB += d;
+    }
+  }
+  moves.forEach((m) => m());
+  return true;
+};
+
 const joinTight = (items: OutIR[]): OutIR[] => {
   const out: OutIR[] = [];
   for (const item of items) {
@@ -714,6 +936,37 @@ const joinTight = (items: OutIR[]): OutIR[] => {
     if (item.kind === 't' && tiny && prev2?.kind === 't' && canJoin(prev2, item) && absorb(prev2, item, (prev as PIR).spacer!)) {
       out.pop();
       join(prev2, item);
+      continue;
+    }
+    // Linhas da mesma estrutura com um vão pequeno entre elas (a "Ficha
+    // rápida" e a lista de entregas da IA: um bloco por linha, 6px entre
+    // eles): UMA tabela, o vão vira linha da cor da página embaixo de cada
+    // linha. Separadas, cada linha era uma tabela com um parágrafo no meio
+    // (time de projetos, dez/2026: "criação de tabelas quebrada").
+    const gapLine = prev?.kind === 'p' && prev.under && prev.spacer !== undefined && prev.spacer <= 12 && !prev.bookmark && !prev.pageBreakBefore && !prev.runs.length;
+    const topLine = item.kind === 't' && item.rows[0].cells.some((c) => c.borders?.top);
+    if (item.kind === 't' && gapLine && !topLine && prev2?.kind === 't' && sameGrid(prev2, item)) {
+      const gap = (prev as PIR).spacer!;
+      const under = (prev as PIR).under!;
+      // Página com imagem de fundo: linha branca viraria tarja sobre a arte —
+      // o vão fica transparente (linha vazia, como entre as linhas do Sumário).
+      if (under === 'art') absorb(prev2, item, gap);
+      else for (const c of prev2.rows[prev2.rows.length - 1].cells) c.borders = { ...c.borders, bottom: { w: gap, color: under } };
+      out.pop();
+      join(prev2, item);
+      continue;
+    }
+    // Entre as linhas, um bloco só com uma imagem (o fio que liga os números
+    // da lista): vira uma linha da tabela, com o vão embaixo dele.
+    const prev3 = out[out.length - 3];
+    const divider = (k: OutIR | undefined): k is PIR =>
+      k?.kind === 'p' && k.runs.length > 0 && k.runs.every((r) => r.kind === 'img' && r.h <= 24) && !k.bookmark && !k.numbering && !k.borderBottom && !k.borderTop && !k.borderLeft && !k.pageBreakBefore;
+    const after = prev?.kind === 'p' && prev.under && prev.spacer !== undefined && prev.spacer <= 24 && !prev.bookmark && !prev.pageBreakBefore && !prev.runs.length;
+    if (item.kind === 't' && after && divider(prev2) && prev3?.kind === 't' && prev2.runs.reduce((a, r) => a + (r.kind === 'img' ? r.w : 0), 0) <= prev3.width && sameGrid(prev3, item)) {
+      const p = { ...prev2, spaceAfter: (prev2.spaceAfter ?? 0) + (prev as PIR).spacer!, indentLeft: (prev2.indentLeft ?? 0) - prev3.indent };
+      prev3.rows.push({ cells: [{ width: prev3.width, children: [p] }] });
+      out.splice(out.length - 2, 2);
+      join(prev3, item);
       continue;
     }
     out.push(item);
@@ -1227,6 +1480,7 @@ const textToParagraphs = (node: Extract<LayoutNode, { k: 'text' }>, region: Box,
       ...oneLineSpacing(para, firstFace, wrapped),
       mark: first ? { run: first, face: firstFace } : undefined,
       numbering: para.list ? listNumbering(para.list, ctx) : undefined,
+      single: !wrapped && node.paras.length === 1 && !para.runs.some((r) => r.br) ? true : undefined,
     });
     // Bloco com barra à esquerda: borda de parágrafo do Word (editável, segue
     // o texto), texto onde estava, e o espaço em volta do bloco.
@@ -2317,6 +2571,7 @@ let linkTargets = new Set<string>();
 const toRuns = (p: PIR): ParagraphChild[] =>
   p.runs.flatMap((r): ParagraphChild[] => {
     if (r.kind === 'br') return [new TextRun({ break: 1 })];
+    if (r.kind === 'tab') return [new TextRun({ children: [new Tab()] })];
     if (r.kind === 'img') {
       const size = { width: Math.round(r.w), height: Math.round(r.h) };
       return [
@@ -2465,6 +2720,7 @@ const toParagraph = (p: PIR): Paragraph => {
     // página anterior já encheu, não sobra uma página em branco.
     children: body,
     pageBreakBefore: p.pageBreakBefore || undefined,
+    tabStops: p.tabs?.map((x) => ({ type: TabStopType.LEFT, position: tw(x) })),
     alignment:
       p.align === 'center' ? AlignmentType.CENTER : p.align === 'right' ? AlignmentType.RIGHT : p.align === 'both' ? AlignmentType.JUSTIFIED : AlignmentType.LEFT,
     indent:
@@ -2480,12 +2736,18 @@ const toParagraph = (p: PIR): Paragraph => {
         : { line: p.line?.rule === 'auto' ? p.line.value : 240, lineRule: LineRuleType.AUTO }),
     },
     numbering: p.numbering ? { reference: p.numbering.ref, level: p.numbering.level, ...(p.numbering.instance ? { instance: p.numbering.instance } : {}) } : undefined,
-    border:
-      p.borderBottom || p.borderTop || p.borderLeft
+    border: p.box
+      ? Object.fromEntries(
+          (['top', 'right', 'bottom', 'left'] as const).map((side, i) => [
+            side,
+            { style: strokeStyle(p.box!.line), size: Math.max(2, Math.round(p.box!.line.w * 6)), color: p.box!.line.color, space: Math.min(31, Math.round(p.box!.pad[i] * 0.75)) },
+          ]),
+        )
+      : p.borderBottom || p.borderTop || p.borderLeft
         ? {
             // Vão até o texto em pontos (o Word vai até 31pt).
             ...(p.borderLeft ? { left: { style: strokeStyle(p.borderLeft), size: Math.max(2, Math.round(p.borderLeft.w * 6)), color: p.borderLeft.color, space: Math.min(31, Math.round(p.borderLeft.space * 0.75)) } } : {}),
-            ...(p.borderBottom ? { bottom: { style: strokeStyle(p.borderBottom), size: Math.max(2, Math.round(p.borderBottom.w * 6)), color: p.borderBottom.color, space: 0 } } : {}),
+            ...(p.borderBottom ? { bottom: { style: strokeStyle(p.borderBottom), size: Math.max(2, Math.round(p.borderBottom.w * 6)), color: p.borderBottom.color, space: Math.min(31, Math.round((p.borderBottom.space ?? 0) * 0.75)) } } : {}),
             ...(p.borderTop ? { top: { style: strokeStyle(p.borderTop), size: Math.max(2, Math.round(p.borderTop.w * 6)), color: p.borderTop.color, space: 0 } } : {}),
           }
         : undefined,
@@ -2763,7 +3025,8 @@ const toTable = (t: TIR): Table => {
             // em cima (no corpo corta) — a letra fica onde ficaria em Simples,
             // metade do aperto abaixo do Studio. Sai do espaço que vem antes
             // (o do parágrafo, depois o espaçador de cima).
-            items = items.map((k) => (k.kind === 'p' && k.tight ? { ...k } : k));
+            // Cópia: o mesmo IR pode ser montado duas vezes (menu do cabeçalho + transbordo).
+            items = items.map((k) => (k.kind === 'p' ? { ...k } : k));
             items.forEach((k, i) => {
               if (k.kind !== 'p' || !k.tight) return;
               let excess = 3 * k.tight; // a compensação (1/4) + metade do aperto (2/4)
@@ -2796,6 +3059,15 @@ const toTable = (t: TIR): Table => {
               const last = items[items.length - 1];
               if (last?.kind === 'p' && !last.spacer && !last.blank) last.spaceAfter = (last.spaceAfter ?? 0) + mb;
               else items = [...items, gap(mb)];
+            }
+            // Espaçador vizinho de um parágrafo de texto vira espaço antes/depois
+            // dele: mesma altura, sem o ¶ vazio que o time de projetos achava
+            // no meio dos cards e do menu ("espaços de texto que dificultam a
+            // edição"). Fica o espaçador colado em tabela (o Word precisa dele),
+            // na capa de linha fixa e nas âncoras de arte.
+            if (!frozen && !backed && !cell.backdrop) {
+              const inner = cell.width - (cell.margins?.[1] ?? 0) - (cell.margins?.[3] ?? 0);
+              items = foldSpacers(boxedText(ruledText(items, inner), inner, cell.fill));
             }
             // Dentro da caixa de texto do card arredondado o Word ignora a
             // margem da célula pra tabela aninhada: o recuo vai na tabela.
@@ -3041,10 +3313,58 @@ export const buildDocument = async ({ layout, fonts, assets, background, coverPa
   // Vão menor que uma linha do corpo fica exato (espaço antes do parágrafo,
   // ou parágrafo-vão que cresce entre tabelas): arredondar pra uma linha
   // inteira somava pontos em cada bloco e a página cheia do Studio transbordava.
-  /** O Studio pôs o bloco de design na página seguinte e a anterior também termina em bloco de design (não em texto corrido). */
-  const designedBreak = (prevPage: number, block: DocumentLayout['blocks'][number]) => {
+  // Blocos para onde algum link do documento aponta (os tópicos do menu).
+  const linked = new Set<string>();
+  const scanLinks = (n: LayoutNode | null): void => {
+    if (n?.k === 'text') for (const p of n.paras) for (const r of p.runs) if (r.link && !/^https?:|^mailto:/.test(r.link)) linked.add(r.link);
+    if (n?.k === 'box') n.kids.forEach(scanLinks);
+  };
+  layout.blocks.forEach((b) => scanLinks(b.tree));
+  layout.pages.forEach((pg) => scanLinks(pg.nav?.tree ?? null));
+  // Cabeçalho feito de conteúdo: o mesmo bloco no alto de 3+ páginas ("Voltar
+  // ao menu · VOCÊ ESTÁ EM …" do AKAD 904f). Correndo, caía no meio da folha.
+  const textOf = (n: LayoutNode | null): string =>
+    !n ? '' : n.k === 'text' ? n.paras.map((p) => p.runs.map((r) => r.t ?? '').join('')).join(' ') : n.k === 'box' ? n.kids.map(textOf).join(' ') : '';
+  const headKey = (b: DocumentLayout['blocks'][number]) => textOf(b.tree).trim().split(/\s+/).slice(0, 3).join(' ');
+  const pageHeads = layout.pages.map((pg) => layout.blocks.find((b) => b.page === pg.index && b.tree)).filter((b): b is DocumentLayout['blocks'][number] => Boolean(b && b.tree && b.tree.box.y - layout.pages[b.page].box.y <= 12 && headKey(b)));
+  const headCount = new Map<string, number>();
+  for (const b of pageHeads) headCount.set(headKey(b), (headCount.get(headKey(b)) ?? 0) + 1);
+  const runningHeads = new Set(pageHeads.filter((b) => (headCount.get(headKey(b)) ?? 0) >= 3).map((b) => b.blockId));
+  /** Bloco que abre um tópico: alvo do menu, ou só um título curto (com subtítulo) em letra maior que o corpo. */
+  const opensTopic = (block: DocumentLayout['blocks'][number]) => {
+    if (linked.has(block.blockId)) return true;
+    const texts: Extract<LayoutNode, { k: 'text' }>[] = [];
+    const collect = (n: LayoutNode | null): void => {
+      if (n?.k === 'text') texts.push(n);
+      else if (n?.k === 'box') n.kids.forEach(collect);
+    };
+    collect(block.tree);
+    const chars = texts.reduce((a, t) => a + t.paras.reduce((b, p) => b + p.runs.reduce((c, r) => c + (r.t?.length ?? 0), 0), 0), 0);
+    const biggest = Math.max(0, ...texts.flatMap((t) => t.paras.map((p) => p.fontSize)));
+    return chars > 0 && chars <= 160 && texts.length <= 3 && biggest >= 1.25 * (docBodyHalf / 1.5);
+  };
+  /** O bloco sai como uma linha de tabela só (ou só texto): o Word não a parte entre páginas. */
+  const oneRow = (out: OutIR[]) => {
+    const tables = out.filter((k): k is TIR => k.kind === 't');
+    return tables.length === 0 || (tables.length === 1 && tables[0].rows.length === 1);
+  };
+  /**
+   * O Studio pôs o bloco na página seguinte. A quebra fica:
+   * - cabeçalho feito de conteúdo, repetido no alto das páginas;
+   * - bloco de design que abre um tópico, depois de outro de design (o título
+   *   não sobra sozinho no pé da folha);
+   * - estrutura de várias linhas (design ou tabela) que cabe numa folha: o
+   *   Studio a levou inteira, e correndo ela partia — cabeçalho da linha do
+   *   tempo numa folha e os cards na outra (Aurora d0da), a tabela "Situação |
+   *   Multa" entre as páginas 7 e 8 (cartilha IVECO 8b9b725e).
+   * Linha única (item da lista, card, aviso) corre — a linha não parte, e o
+   * time de projetos achava "uma quebra de página em toda nova página" (dez/2026).
+   */
+  const designedBreak = (prevPage: number, block: DocumentLayout['blocks'][number], out: OutIR[]) => {
     const last = layout.blocks.filter((b) => b.page === prevPage && b.tree).at(-1);
-    return block.type === 'design_block' && last?.type === 'design_block';
+    if (runningHeads.has(block.blockId)) return true;
+    if (block.type === 'design_block' && last?.type === 'design_block' && opensTopic(block)) return true;
+    return (block.type === 'design_block' || block.type === 'table') && !oneRow(out) && extent(block.tree!).h <= pageH * 0.85;
   };
   const blanksFor = (gap: number) => (gap < bodyLine * 0.95 ? 0 : Math.max(1, Math.floor(gap / bodyLine + 0.2)));
   for (const [gi, group] of groups.entries()) {
@@ -3128,18 +3448,20 @@ export const buildDocument = async ({ layout, fonts, assets, background, coverPa
         }
         const area = extent(tree);
         const region = { x: pad.left, y: area.y, w: pageW - pad.left - pad.right, h: area.h };
-        const out = mergeTables(
-          joined
-            ? [await renderColumns([[(tree as Extract<LayoutNode, { k: 'box' }>).kids[0], (tree as Extract<LayoutNode, { k: 'box' }>).kids[1]], [(tree as Extract<LayoutNode, { k: 'box' }>).kids[2]]], region, ctx, [])]
-            : await renderRegion([tree], region, ctx),
-        );
+        const rendered = joined
+          ? [await renderColumns([[(tree as Extract<LayoutNode, { k: 'box' }>).kids[0], (tree as Extract<LayoutNode, { k: 'box' }>).kids[1]], [(tree as Extract<LayoutNode, { k: 'box' }>).kids[2]]], region, ctx, [])]
+          : await renderRegion([tree], region, ctx);
+        // mergeTables lê as métricas do corpo (inlineRow): depois dos awaits,
+        // outro documento pode ter trocado o global.
+        useBodyMetrics();
+        const out = mergeTables(rendered);
         let placed: OutIR[];
         const slide = area.h >= pageH * 0.85;
         if (!cursor) {
           // Primeiro bloco da página: a distância do topo continua exata.
           trimTop(out, pageTop(block.page) + marginTop - area.y);
           placed = withGap(out, Math.max(0, area.y - (pageTop(block.page) + marginTop)));
-        } else if (cursor.page !== block.page && (slide || cursor.slide || designedBreak(cursor.page, block))) {
+        } else if (cursor.page !== block.page && (slide || cursor.slide || designedBreak(cursor.page, block, out))) {
           // Slide (bloco do tamanho da página): cada um na sua folha. Página
           // montada com blocos de design (cards, títulos de tópico): a quebra
           // do Studio vale — correndo, o título ficava sozinho no pé da folha
@@ -3158,6 +3480,8 @@ export const buildDocument = async ({ layout, fonts, assets, background, coverPa
           const blanks: PIR[] = Array.from({ length: n }, () => ({ kind: 'p', runs: [], blank: true }));
           // Vão pequeno (linhas de um quadro, 8px): não é espaço entre tópicos — fica exato.
           placed = n ? [...blanks, ...out] : withGap(out, Math.max(0, gap));
+          const lead = placed[0];
+          if (!n && cursor.page === block.page && lead !== out[0] && lead?.kind === 'p' && lead.spacer !== undefined) lead.under = page?.bgImage ? 'art' : page?.bgColor ?? 'ffffff';
         }
         // Bloco do tamanho da página (slide): a tabela tem que caber na área
         // útil — encolhe só as linhas sem texto (margens, vãos). Se passar
