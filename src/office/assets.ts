@@ -6,7 +6,7 @@
 import type { Page } from 'puppeteer-core';
 
 import { closeNow, getBrowser } from '../browser.js';
-import type { Box } from './layout.js';
+import type { Box, DocumentLayout, LayoutNode } from './layout.js';
 
 export type ImageData = { data: Buffer; type: 'png' | 'jpg' | 'gif' | 'bmp'; svg?: Buffer; aspect?: number };
 
@@ -25,7 +25,19 @@ export type Assets = {
   layers: (pageIndex: number, alone: number[], whole: number[], clip: Box) => Promise<ImageData | null>;
   /** Fundo de página raster: recorte "cover" como no Studio. */
   pageImage: (src: string, w: number, h: number) => Promise<ImageData | null>;
+  /**
+   * Prepara de antemão, em paralelo, as imagens do documento (download, SVG
+   * e WebP redesenhados) — a montagem pede uma por vez e, num documento
+   * grande (centenas de imagens), a fila estourava o prazo do nativo e o
+   * download caía no iLovePDF. Não espera: quem montar acha tudo no cache.
+   * `skipPages`: capas (vão em foto, as imagens delas não são pedidas).
+   * Devolve o `stop`, para chamar quando a montagem terminar ou falhar.
+   */
+  warm: (layout: DocumentLayout, skipPages?: Set<number>) => () => void;
 };
+
+/** Quantas imagens preparadas ao mesmo tempo (cada SVG/WebP abre uma aba no Chromium). */
+const WARM_CONCURRENCY = 6;
 
 /** Proporção do desenho de um SVG (viewBox, ou largura/altura). */
 const svgAspect = (svg: Buffer): number | undefined => {
@@ -132,6 +144,32 @@ const redraw = async (data: Buffer, mime: string, w: number, h: number, fit: 'co
   }
 };
 
+/**
+ * Captura um pedaço da página de render (coordenadas do documento). Rola até
+ * ele e captura só a tela: com captureBeyondViewport o Chromium redesenha a
+ * superfície do documento inteiro a cada captura — ~1s por captura num
+ * documento de 100+ páginas (bem mais no servidor), e o Word nativo estourava
+ * o prazo e caía no iLovePDF. Pedaço maior que a tela: do jeito antigo.
+ */
+export const shoot = async (
+  page: Page,
+  area: { x: number; y: number; width: number; height: number },
+  options: { omitBackground?: boolean } = {},
+): Promise<Uint8Array> => {
+  // O mesmo arredondamento que o Puppeteer aplica antes de recortar pela tela.
+  const x = Math.round(area.x);
+  const y = Math.round(area.y);
+  const clip = { x, y, width: Math.round(area.width + area.x - x), height: Math.round(area.height + area.y - y) };
+  const inView = (await page.evaluate(`(() => {
+    const c = ${JSON.stringify(clip)};
+    const v = window.visualViewport;
+    if (!v || c.width > v.width || c.height > v.height) return false;
+    window.scrollTo(c.x + c.width > v.width ? c.x : 0, c.y);
+    return c.x >= v.pageLeft && c.y >= v.pageTop && c.x + c.width <= v.pageLeft + v.width && c.y + c.height <= v.pageTop + v.height;
+  })()`)) as boolean;
+  return page.screenshot({ type: 'png', omitBackground: options.omitBackground, captureBeyondViewport: !inView, clip });
+};
+
 /** `signal`: exportação cancelada (prazo estourado) — nada novo começa, abas auxiliares fecham. */
 export const makeAssets = (page: Page, signal?: AbortSignal): Assets => {
   const cache = new Map<string, Promise<ImageData | null>>();
@@ -207,8 +245,12 @@ export const makeAssets = (page: Page, signal?: AbortSignal): Assets => {
   const capture = async (id: number, mode: 'all' | 'alone' | 'notext', clip?: Box): Promise<ImageData | null> => {
     signal?.throwIfAborted();
     const alone = mode === 'alone';
-    const el = await page.$(`[data-dx="${id}"]`);
-    if (!el) return null;
+    // Caixa do elemento na página (como o el.screenshot do Puppeteer, que capturava além da tela).
+    const rect = (await page.evaluate(
+      `(() => { const e = document.querySelector('[data-dx="${id}"]'); if (!e) return null; if (!e.getClientRects().length) return 'hidden'; const r = e.getBoundingClientRect(); return { x: r.left + scrollX, y: r.top + scrollY, width: r.width, height: r.height }; })()`,
+    )) as { x: number; y: number; width: number; height: number } | 'hidden' | null;
+    if (!rect) return null;
+    if (rect === 'hidden' || !rect.width || !rect.height) throw new Error(`Node ${id} is empty or not visible`);
     await page.evaluate(`(() => {
       const target = document.querySelector('[data-dx="${id}"]');
       // O que já estava escondido continua escondido (texto oculto não aparece na captura).
@@ -235,11 +277,7 @@ export const makeAssets = (page: Page, signal?: AbortSignal): Assets => {
       }
     })()`);
     try {
-      const data = Buffer.from(
-        clip
-          ? await page.screenshot({ type: 'png', omitBackground: true, captureBeyondViewport: true, clip: shotArea(clip) })
-          : await el.screenshot({ type: 'png', omitBackground: true }),
-      );
+      const data = Buffer.from(await shoot(page, clip ? shotArea(clip) : rect, { omitBackground: true }));
       return { data, type: 'png' as const };
     } finally {
       await page.evaluate(`(() => {
@@ -282,7 +320,7 @@ export const makeAssets = (page: Page, signal?: AbortSignal): Assets => {
       document.head.appendChild(style);
     })()`);
     try {
-      const shot = await page.screenshot({ type: 'png', omitBackground: true, captureBeyondViewport: true, clip: shotArea(clip) });
+      const shot = await shoot(page, shotArea(clip), { omitBackground: true });
       return { data: Buffer.from(shot), type: 'png' };
     } finally {
       await page.evaluate(`(() => {
@@ -292,5 +330,49 @@ export const makeAssets = (page: Page, signal?: AbortSignal): Assets => {
       })()`);
     }
   };
-  return { image, raster, paint, backdrop, pageImage, layers };
+  const warm = (layout: DocumentLayout, skipPages = new Set<number>()) => {
+    let stopped = false;
+    const jobs: { key: string; src: string; run: () => Promise<ImageData | null> }[] = [];
+    const seen = new Set<string>();
+    const add = (key: string, src: string, run: () => Promise<ImageData | null>) => {
+      if (seen.has(key)) return;
+      seen.add(key);
+      jobs.push({ key, src, run });
+    };
+    // Os mesmos pedidos (URL e tamanho) que a montagem faz: é a chave do cache.
+    const walk = (n: LayoutNode | null | undefined) => {
+      if (!n) return;
+      if (n.k === 'img') add(`${n.src}|${Math.round(n.box.w)}x${Math.round(n.box.h)}`, n.src, () => image(n.src, n.box.w, n.box.h));
+      if (n.k !== 'box') return;
+      if (n.bgImage && /\.svg(\?|$)/i.test(n.bgImage)) {
+        const src = n.bgImage;
+        add(`${src}|${Math.round(n.box.w)}x${Math.round(n.box.h)}`, src, () => image(src, n.box.w, n.box.h));
+      }
+      n.kids.forEach(walk);
+    };
+    for (const [i, p] of layout.pages.entries()) {
+      walk(p.nav?.tree);
+      const src = p.bgImage;
+      if (src && !skipPages.has(i)) add(`page|${src}|${Math.round(p.box.w)}x${Math.round(p.box.h)}`, src, () => pageImage(src, p.box.w, p.box.h));
+    }
+    for (const b of layout.blocks) if (!skipPages.has(b.page)) walk(b.tree);
+    let next = 0;
+    const worker = async () => {
+      while (next < jobs.length && !stopped && !signal?.aborted) {
+        const job = jobs[next++];
+        const got = await job.run().catch(() => null);
+        // Falhou na pré-carga (rede, Chromium ocupado): sai do cache, e a
+        // montagem tenta de novo quando pedir — a pré-carga nunca tira imagem do documento.
+        if (!got && cache.get(job.key)) {
+          cache.delete(job.key);
+          downloads.delete(job.src);
+        }
+      }
+    };
+    for (let i = 0; i < Math.min(WARM_CONCURRENCY, jobs.length); i++) void worker();
+    return () => {
+      stopped = true;
+    };
+  };
+  return { image, raster, paint, backdrop, pageImage, layers, warm };
 };

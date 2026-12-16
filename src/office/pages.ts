@@ -4,7 +4,7 @@
  */
 import type { Page } from 'puppeteer-core';
 
-import type { Assets, ImageData } from './assets.js';
+import { shoot, type Assets, type ImageData } from './assets.js';
 import type { DocumentLayout, FooterNumberFormat, LayoutNode } from './layout.js';
 
 /**
@@ -76,32 +76,49 @@ export const coverPagesOf = (layout: DocumentLayout): Set<number> => {
  * desenhada pelo Chromium (o Office não desenha certo todo SVG e fundo não se
  * edita).
  */
-export const pageBackgrounds = (page: Page, layout: DocumentLayout, covers: Set<number>, assets: Assets) =>
-  async (index: number): Promise<ImageData | null> => {
+export const pageBackgrounds = (page: Page, layout: DocumentLayout, covers: Set<number>, assets: Assets) => {
+  const shots = new Map<number, ImageData>();
+  /**
+   * Capas capturadas com o texto do documento transparente. Em lote (`prepare`,
+   * antes da montagem): o estilo entra e sai uma vez só — cada troca recalcula
+   * o documento inteiro, e com uma troca por capa um documento de 100+
+   * páginas estourava o prazo do Word nativo.
+   */
+  const captureCovers = async (indexes: number[]) => {
+    await page.evaluate(`(() => {
+      const style = document.createElement('style');
+      style.id = 'dx-cover';
+      style.textContent = '[data-dx-text], [data-dx-text] * { color: transparent !important; -webkit-text-fill-color: transparent !important; text-decoration-color: transparent !important; text-shadow: none !important; }';
+      document.head.appendChild(style);
+    })()`);
+    try {
+      for (const index of indexes) {
+        const p = layout.pages[index];
+        if (!p) continue;
+        const shot = await shoot(page, { x: p.box.x, y: p.box.y, width: p.box.w, height: p.box.h });
+        shots.set(index, { data: Buffer.from(shot), type: 'png' });
+      }
+    } finally {
+      await page.evaluate(`document.getElementById('dx-cover')?.remove()`);
+    }
+  };
+  const art = async (index: number): Promise<ImageData | null> => {
     const p = layout.pages[index];
     if (!p) return null;
     if (covers.has(index)) {
-      await page.evaluate(`(() => {
-        const style = document.createElement('style');
-        style.id = 'dx-cover';
-        style.textContent = '[data-dx-text], [data-dx-text] * { color: transparent !important; -webkit-text-fill-color: transparent !important; text-decoration-color: transparent !important; text-shadow: none !important; }';
-        document.head.appendChild(style);
-      })()`);
-      try {
-        const shot = await page.screenshot({
-          type: 'png',
-          clip: { x: p.box.x, y: p.box.y, width: p.box.w, height: p.box.h },
-          captureBeyondViewport: true,
-        });
-        return { data: Buffer.from(shot), type: 'png' };
-      } finally {
-        await page.evaluate(`document.getElementById('dx-cover')?.remove()`);
-      }
+      if (!shots.has(index)) await captureCovers([index]);
+      const shot = shots.get(index) ?? null;
+      shots.delete(index); // já foi para o documento: não segura a memória até o fim
+      return shot;
     }
     if (!p.bgImage) return null;
     const img = await assets.pageImage(p.bgImage, p.box.w, p.box.h);
     return img?.svg ? { data: img.data, type: img.type } : img;
   };
+  /** Captura todas as capas de uma vez (chamar antes da montagem, fora de qualquer outra captura). */
+  art.prepare = () => captureCovers([...covers].sort((a, b) => a - b));
+  return art;
+};
 
 /** Diferença entre o número do Studio e a posição da página ("02/28" na 3ª página: -1). */
 export type PageOffsets = { current: number; total: number; format: FooterNumberFormat };

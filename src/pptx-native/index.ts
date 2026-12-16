@@ -184,7 +184,14 @@ const pack = async (deck: Deck, title: string, fontsUrl: string, signal?: AbortS
   return Buffer.from(zipSync(files, { level: 6 }));
 };
 
-export const renderNativePptx = async (args: { documentId: string; workspaceId: string; appUrl: string; signal?: AbortSignal }): Promise<{ buffer: Buffer; title: string }> => {
+export const renderNativePptx = async (args: {
+  documentId: string;
+  workspaceId: string;
+  appUrl: string;
+  signal?: AbortSignal;
+  /** Layout lido: quantas páginas (o /docx e o /pptx esticam o prazo para documento grande). */
+  onLayout?: (pages: number) => void;
+}): Promise<{ buffer: Buffer; title: string }> => {
   const fonts = await loadFontResolver(args.appUrl);
   return withRenderPage(args, async ({ page, meta }) => {
     // O PowerPoint só aceita slide de 1 a 56 polegadas: página contínua
@@ -193,12 +200,14 @@ export const renderNativePptx = async (args: { documentId: string; workspaceId: 
       if (emu(v) < 914400 || emu(v) > 51206400) throw new Error(`página de ${Math.round(v)}px não cabe num slide`);
     }
     const layout = await readLayout(page, meta);
+    args.onLayout?.(layout.pages.length);
     // Nitidez das capturas (ícones, gradientes): só a densidade muda, o layout não.
     await page.setViewport({ width: meta.pageWidthPx, height: meta.pageHeightPx, deviceScaleFactor: SCALE });
     const assets = makeAssets(page, args.signal);
+    const stopWarm = assets.warm(layout);
     // Sem capa "em foto": no PowerPoint tudo fica no lugar, editável.
     const background = pageBackgrounds(page, layout, new Set(), assets);
-    const deck = await buildDeck({ layout, fonts, assets, background });
+    const deck = await buildDeck({ layout, fonts, assets, background }).finally(stopWarm);
     args.signal?.throwIfAborted();
     const title = meta.title ?? 'document';
     return { buffer: await pack(deck, title, `${args.appUrl}/word-fonts/`, args.signal), title };

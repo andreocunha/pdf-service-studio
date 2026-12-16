@@ -2999,8 +2999,17 @@ export const buildDocument = async ({ layout, fonts, assets, background, coverPa
   layout.blocks.forEach((b) => scan(b.tree));
   const [bodyFamily, bodySizeHalf, bodyLinePx] = ([...tally.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? 'Arial|20|18').split('|');
   const bodyLine = Number(bodyLinePx) || 18;
-  simpleRatio = fonts.resolve(bodyFamily, 400, false)?.lineHeight ?? 1.2;
-  bodyHalf = Number(bodySizeHalf) || 20;
+  // Medidas do corpo deste documento. As variáveis do módulo são de todos:
+  // com dois downloads ao mesmo tempo, o outro trocava os valores no meio da
+  // montagem e o espaçamento saía com a fonte dele. Reposto antes de cada
+  // trecho síncrono que as lê (rodapé, conversão final).
+  const docSimpleRatio = fonts.resolve(bodyFamily, 400, false)?.lineHeight ?? 1.2;
+  const docBodyHalf = Number(bodySizeHalf) || 20;
+  const useBodyMetrics = () => {
+    simpleRatio = docSimpleRatio;
+    bodyHalf = docBodyHalf;
+  };
+  useBodyMetrics();
 
   type SectionIR = {
     gi: number;
@@ -3227,6 +3236,7 @@ export const buildDocument = async ({ layout, fonts, assets, background, coverPa
     }
 
     const withFooter = group.pages.find((i) => layout.pages[i]?.footer?.number);
+    useBodyMetrics(); // o rodapé já sai pronto aqui (depois de awaits)
     const foot = withFooter !== undefined ? buildFooter(layout, withFooter, pad, ctx) : buildFooter(layout, -1, pad, ctx);
     pageOffsets ??= foot.offsets;
     const headerLogos = logosHere.map(({ image, box }) =>
@@ -3267,6 +3277,8 @@ export const buildDocument = async ({ layout, fonts, assets, background, coverPa
       for (const r of p.runs) if (r.kind === 'text' && r.run.link && !/^https?:|^mailto:/.test(r.run.link)) referenced.add(r.run.link);
     }
   }
+  // Daqui até o fim não há await: nenhum outro documento roda no meio.
+  useBodyMetrics();
   linkTargets = new Set();
   roundShapes = [];
   roundDepth = 0;
