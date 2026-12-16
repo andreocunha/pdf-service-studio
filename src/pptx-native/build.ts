@@ -272,13 +272,15 @@ export const buildDeck = async ({ layout, fonts, assets, background }: BuildInpu
 
     // --- formas -----------------------------------------------------------
 
-    const geometry = (b: Box, radius?: number) => {
+    /** `radius: 'ellipse'` = elipse de verdade (CSS 50% numa caixa não quadrada). */
+    const geometry = (b: Box, radius?: number | 'ellipse') => {
+      if (radius === 'ellipse') return '<a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom>';
       if (!radius || radius < 0.5) return '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>';
       const adj = Math.min(50000, Math.round((radius / Math.max(1, Math.min(b.w, b.h))) * 100000));
       return `<a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val ${adj}"/></a:avLst></a:prstGeom>`;
     };
 
-    const rect = (b: Box, fill: string | Tint | null, line?: Border, radius?: number, name = 'Forma', effects = '') => {
+    const rect = (b: Box, fill: string | Tint | null, line?: Border, radius?: number | 'ellipse', name = 'Forma', effects = '') => {
       const id = nextId++;
       const ln = line ? lineXml(line) : '<a:ln><a:noFill/></a:ln>';
       shapes.push(
@@ -311,7 +313,7 @@ export const buildDeck = async ({ layout, fonts, assets, background }: BuildInpu
       for (const s of n.shadow ?? []) {
         if (s.blur > 0 || (!s.spread && !s.x && !s.y)) continue;
         const b = { x: n.box.x + s.x - s.spread, y: n.box.y + s.y - s.spread, w: n.box.w + 2 * s.spread, h: n.box.h + 2 * s.spread };
-        rect(b, { color: s.color, alpha: s.alpha }, undefined, n.radius ? n.radius + s.spread : undefined, 'Contorno');
+        rect(b, { color: s.color, alpha: s.alpha }, undefined, n.ellipse ? 'ellipse' : n.radius ? n.radius + s.spread : undefined, 'Contorno');
       }
       const effects = fill ? shadowXml(n.shadow, n.box) : '';
       const same = (a?: Border, b?: Border) => a && b && a.w === b.w && a.color === b.color && a.style === b.style && a.raw?.alpha === b.raw?.alpha;
@@ -319,7 +321,7 @@ export const buildDeck = async ({ layout, fonts, assets, background }: BuildInpu
         // A borda do CSS fica por dentro da caixa; a do PowerPoint, centrada na linha.
         const w = list[0]!.w;
         const b = { x: n.box.x + w / 2, y: n.box.y + w / 2, w: n.box.w - w, h: n.box.h - w };
-        return rect(b, fill, list[0], n.radius ? Math.max(0, n.radius - w / 2) : undefined, 'Forma', effects);
+        return rect(b, fill, list[0], n.ellipse ? 'ellipse' : n.radius ? Math.max(0, n.radius - w / 2) : undefined, 'Forma', effects);
       }
       // Borda grossa de um lado só num card arredondado (faixa de destaque à
       // esquerda): em camadas, pra faixa acompanhar a curva como no Studio —
@@ -351,7 +353,7 @@ export const buildDeck = async ({ layout, fonts, assets, background }: BuildInpu
         }
         return rect(card, n.fill, undefined, n.radius, 'Forma');
       }
-      if (fill) rect(n.box, fill, undefined, n.radius, 'Forma', effects);
+      if (fill) rect(n.box, fill, undefined, n.ellipse ? 'ellipse' : n.radius, 'Forma', effects);
       // Bordas soltas (divisória embaixo do título, linha do tempo tracejada): uma por lado.
       const { x, y, w, h } = n.box;
       const side = (border: Border | undefined, bar: Box, from: [number, number], to: [number, number]) => {

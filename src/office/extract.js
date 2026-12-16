@@ -62,6 +62,21 @@
   };
   /** Comprimento do CSS ("24px") como aparece na página. */
   const len = (el, v) => (parseFloat(v) || 0) * scaleOf(el);
+  const CORNERS = ['TopLeft', 'TopRight', 'BottomRight', 'BottomLeft'];
+  /** Raios dos cantos em px da página. "50%" é da caixa (o computed style
+   * devolve o percentual): lido como px, um círculo de 300px virava raio 50. */
+  const cornerRadii = (el, cs) => {
+    const b = box(el);
+    return CORNERS.map((c) => {
+      const v = cs[`border${c}Radius`];
+      return String(v).includes('%') ? (parseFloat(v) / 100) * Math.min(b.w, b.h) : len(el, v);
+    });
+  };
+  /** Todos os cantos ≥ 50%: elipse (círculo, se a caixa for quadrada). */
+  const isEllipse = (cs) => CORNERS.every((c) => {
+    const v = String(cs[`border${c}Radius`]);
+    return v.endsWith('%') && parseFloat(v) >= 50;
+  });
 
   /** Área do conteúdo (sem padding e borda): onde o texto começa de verdade. */
   const contentBox = (el) => {
@@ -263,9 +278,10 @@
     const pad = ['Top', 'Right', 'Bottom', 'Left'].map((s) => len(el, cs[`padding${s}`]));
     if (pad.some((v) => v > 0)) d.pad = pad;
     // Raio (o maior canto): círculo pequeno com ícone/texto vai como imagem redonda.
-    const corners = ['TopLeft', 'TopRight', 'BottomRight', 'BottomLeft'].map((c) => len(el, cs[`border${c}Radius`]));
+    const corners = cornerRadii(el, cs);
     const radius = Math.max(...corners);
     if (radius > 0.5) d.radius = radius;
+    if (radius > 0.5 && isEllipse(cs)) d.ellipse = true;
     // Cantos diferentes (só os de baixo arredondados): o Word não tem forma pra isso.
     if (radius > 0.5 && Math.min(...corners) < radius - 1) d.uneven = true;
     // Sombra: o Word ignora (o fundo vai no preenchimento da tabela); o PowerPoint desenha.
@@ -622,7 +638,7 @@
     const abs = cs.position === 'absolute' || cs.position === 'fixed';
     if (tag === 'IMG') {
       el.setAttribute('data-dx', String(nextId));
-      const r = Math.max(...['TopLeft', 'TopRight', 'BottomRight', 'BottomLeft'].map((c) => len(el, cs[`border${c}Radius`])));
+      const r = Math.max(...cornerRadii(el, cs));
       const radius = r > 0.5 ? r : undefined;
       // Girada/espelhada: o arquivo está de outro jeito — só a captura mostra igual.
       if (turned(el)) return { k: 'raster', id: nextId++, box: b, abs };

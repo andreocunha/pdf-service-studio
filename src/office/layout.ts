@@ -90,6 +90,8 @@ type Deco = {
   radius?: number;
   /** Cantos com raios diferentes. */
   uneven?: boolean;
+  /** border-radius ≥ 50% em todos os cantos: elipse, não retângulo arredondado. */
+  ellipse?: boolean;
   /** Pintura que o Word não tem (gradiente, sombra, imagem): vai capturada, atrás do texto. */
   paint?: boolean;
   abs?: boolean;
